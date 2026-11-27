@@ -44,6 +44,15 @@ if CommandLine.arguments.contains("--diagnose") {
     exit(0)
 }
 
+#if DEBUG
+/// `--preview-setup <step>` shows the setup window alone, with no part of the app running, to look at it.
+/// HS_AX, HS_SR, HS_TRY and HS_SPACES set what it shows. Debug builds only.
+if let index = CommandLine.arguments.firstIndex(of: "--preview-setup") {
+    let step = CommandLine.arguments.dropFirst(index + 1).first.flatMap(SetupStep.init(rawValue:)) ?? .welcome
+    SetupPreview.run(step: step)
+}
+#endif
+
 // Two instances would both post a swipe and switch two spaces.
 if let bundleID = Bundle.main.bundleIdentifier {
     let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
