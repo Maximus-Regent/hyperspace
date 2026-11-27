@@ -13,7 +13,7 @@ enum MenuBarIcon {
         }
         // The menu bar gives it the right colour, also when it is selected or dimmed.
         image.isTemplate = true
-        image.accessibilityDescription = "Interspace"
+        image.accessibilityDescription = "Hyperspace"
         return image
     }
 

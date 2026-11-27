@@ -9,7 +9,8 @@ struct SpaceLayout {
     let desktopIDs: [UInt64]
     let screen: NSScreen
 
-    var displayID: CGDirectDisplayID { screen.displayID }
+    let displayID: CGDirectDisplayID
+    fileprivate let screenUUID: String?
 }
 
 extension NSScreen {
@@ -60,41 +61,60 @@ enum Spaces {
         mainConnection != nil && copyManagedDisplaySpaces != nil
     }
 
-    static func layout(for screen: NSScreen) -> SpaceLayout? {
+    /// Keep the dictionaries in their native form. Only a few fields of the WindowServer reply are needed.
+    private static func displayEntry(for uuid: String?) -> NSDictionary? {
         guard let mainConnection, let copyManagedDisplaySpaces else { return nil }
         let connection = mainConnection()
         guard connection != 0,
-              let displays = copyManagedDisplaySpaces(connection, nil)?.takeRetainedValue() as? [[String: Any]],
-              !displays.isEmpty
+              let displays = copyManagedDisplaySpaces(connection, nil)?.takeRetainedValue() as NSArray?,
+              displays.count > 0
         else { return nil }
 
-        let uuid = displayUUID(for: screen)
-        // With "Displays have separate Spaces" off there is one entry, named "Main".
-        let entry = displays.first { ($0["Display Identifier"] as? String) == uuid } ?? displays[0]
-
-        guard let spaces = entry["Spaces"] as? [[String: Any]] else { return nil }
-        let ids = spaces.compactMap { ($0["id64"] as? NSNumber)?.uint64Value }
-        guard !ids.isEmpty,
-              let current = ((entry["Current Space"] as? [String: Any])?["id64"] as? NSNumber)?.uint64Value,
-              let index = ids.firstIndex(of: current)
-        else { return nil }
-
-        let desktops = spaces.compactMap { space -> UInt64? in
-            guard (space["type"] as? NSNumber)?.intValue == 0 else { return nil }
-            return (space["id64"] as? NSNumber)?.uint64Value
+        // With "Displays have separate Spaces" off there is one entry, named "Main", for every display.
+        if displays.count == 1 { return displays[0] as? NSDictionary }
+        var main: NSDictionary?
+        for case let display as NSDictionary in displays {
+            guard let identifier = display["Display Identifier"] as? String else { continue }
+            if identifier == uuid { return display }
+            if identifier == "Main" { main = display }
         }
+        return main
+    }
 
+    static func layout(for screen: NSScreen) -> SpaceLayout? {
+        let id = screen.displayID
+        return layout(for: screen, id: id, uuid: displayUUID(for: id))
+    }
+
+    /// The display is the same during a switch. Only its spaces need to be read again.
+    static func layout(for previous: SpaceLayout) -> SpaceLayout? {
+        layout(for: previous.screen, id: previous.displayID, uuid: previous.screenUUID)
+    }
+
+    private static func layout(for screen: NSScreen, id: CGDirectDisplayID, uuid: String?) -> SpaceLayout? {
+        // One WindowServer round trip.
+        let start = Perf.now
+        defer { Perf.us("spaces.read", since: start) }
+        guard let entry = displayEntry(for: uuid), let spaces = entry["Spaces"] as? NSArray,
+              let current = ((entry["Current Space"] as? NSDictionary)?["id64"] as? NSNumber)?.uint64Value
+        else { return nil }
+        var ids: [UInt64] = []
+        var desktops: [UInt64] = []
+        ids.reserveCapacity(spaces.count)
+        for case let space as NSDictionary in spaces {
+            guard let id = (space["id64"] as? NSNumber)?.uint64Value else { continue }
+            ids.append(id)
+            if (space["type"] as? NSNumber)?.intValue == 0 { desktops.append(id) }
+        }
+        guard let index = ids.firstIndex(of: current) else { return nil }
         return SpaceLayout(
             displayUUID: (entry["Display Identifier"] as? String) ?? uuid ?? "Main",
-            spaceIDs: ids,
-            currentIndex: index,
-            desktopIDs: desktops,
-            screen: screen
+            spaceIDs: ids, currentIndex: index, desktopIDs: desktops, screen: screen, displayID: id, screenUUID: uuid
         )
     }
 
-    private static func displayUUID(for screen: NSScreen) -> String? {
-        guard let uuid = CGDisplayCreateUUIDFromDisplayID(screen.displayID)?.takeRetainedValue() else { return nil }
+    private static func displayUUID(for id: CGDirectDisplayID) -> String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String?
     }
 }

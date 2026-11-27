@@ -92,6 +92,9 @@ enum Config {
     static let refreshAfterSwitch = true
     /// Number of space snapshots kept in memory.
     static let snapshotCacheLimit = 16
+    /// The most memory the snapshots may take together, full and compressed. The oldest go first.
+    /// 400 MB is about nine full images on a 14" MacBook Pro display.
+    static let snapshotMemoryBudget = 400 * 1024 * 1024
     /// Spaces further than this from the current one keep their image compressed, with no loss of pixels.
     /// An image is made full again when its space comes this near, one step before it can show.
     /// So this must be more than `Overlay.reach`.

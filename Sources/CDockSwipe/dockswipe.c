@@ -32,12 +32,14 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/sysctl.h>
 
 // MARK: - Private event constants
@@ -88,13 +90,15 @@ static const CFTimeInterval kSyntheticWindow = 1.0;
 // The gesture tap is on a thread of its own, so a busy main thread never holds back the gesture events
 // of other apps. The main thread posts the swipes and sets `gSuppress`; the tap thread reads them.
 // Everything the two threads share is atomic.
-static CFMachPortRef gTap = NULL;
+static _Atomic(CFMachPortRef) gTap = NULL;
 static atomic_bool gSuppress = false;
 static atomic_bool gTracking = false;
 static atomic_uint gSyntheticToPass = 0;
 static _Atomic(CFAbsoluteTime) gLastPostTime = 0;
-// Main thread only.
-static int gNaturalScrolling = -1;
+// -1: not read yet. Written by the notification callback, read when a swipe is posted.
+static atomic_int gNaturalScrolling = -1;
+static bool gNaturalScrollingObserved = false;
+static pid_t gOwnPid = 0;
 
 // MARK: - macOS 27 payload
 
@@ -254,23 +258,23 @@ static CGEventRef augment_event(CGEventRef event) {
     return result;
 }
 
-bool ds_requires_event_augmentation(void) {
-    static int cached = -1;
-    if (cached != -1) {
-        return cached;
-    }
+// Read once, before any thread can ask: the main thread and the tap thread both call this.
+static pthread_once_t gAugmentationOnce = PTHREAD_ONCE_INIT;
+static bool gRequiresAugmentation = false;
 
+static void read_os_version(void) {
     char version[32] = {0};
     size_t size = sizeof(version);
     int major = 0;
-    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) != 0 ||
-        sscanf(version, "%d", &major) < 1) {
-        cached = 0;
-        return false;
+    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) == 0 &&
+        sscanf(version, "%d", &major) == 1) {
+        gRequiresAugmentation = major >= 27;
     }
+}
 
-    cached = (major >= 27) ? 1 : 0;
-    return cached;
+bool ds_requires_event_augmentation(void) {
+    pthread_once(&gAugmentationOnce, read_os_version);
+    return gRequiresAugmentation;
 }
 
 // MARK: - Posting
@@ -280,20 +284,22 @@ static void natural_scrolling_changed(CFNotificationCenterRef center, void *obse
                                       CFDictionaryRef userInfo) {
     (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
     CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
-    gNaturalScrolling = -1;
+    atomic_store(&gNaturalScrolling, -1);
 }
 
 // On macOS 27 "right" is negative, and the Dock reads the posted sign through the
 // natural scrolling preference, so it flips again with natural scrolling off.
 static double modern_swipe_sign(DSDirection direction) {
-    if (gNaturalScrolling < 0) {
+    int natural = atomic_load(&gNaturalScrolling);
+    if (natural < 0) {
         Boolean valid = false;
-        Boolean natural = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"),
-                                                          kCFPreferencesAnyApplication, &valid);
-        gNaturalScrolling = (!valid || natural) ? 1 : 0;
+        Boolean value = CFPreferencesGetAppBooleanValue(CFSTR("com.apple.swipescrolldirection"),
+                                                        kCFPreferencesAnyApplication, &valid);
+        natural = (!valid || value) ? 1 : 0;
+        atomic_store(&gNaturalScrolling, natural);
     }
     const double sign = (direction == DSDirectionRight) ? -1.0 : 1.0;
-    return gNaturalScrolling ? sign : -sign;
+    return natural ? sign : -sign;
 }
 
 static bool post_modern(int phase, DSDirection direction) {
@@ -331,7 +337,7 @@ static bool post_modern(int phase, DSDirection direction) {
     }
     CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
 
-    if (gTap) {
+    if (atomic_load(&gTap)) {
         // Before the events are posted: the tap thread can get them at once.
         atomic_fetch_add(&gSyntheticToPass, 2);
     }
@@ -377,12 +383,23 @@ bool ds_post_switch(DSDirection direction) {
 
 // MARK: - Tap
 
+static bool is_own_synthetic(CGEventRef event, uint32_t eventType) {
+    pid_t sourcePid = (pid_t)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
+    if (sourcePid != 0 && sourcePid == gOwnPid) return true;
+    if (eventType == kCGSEventGesture) return sourcePid == 0;
+    if ((uint32_t)CGEventGetIntegerValueField(event, kCGEventGestureHIDType) != kIOHIDEventTypeDockSwipe) return false;
+    double progress = fabs(CGEventGetDoubleValueField(event, kCGEventGestureSwipeProgress));
+    double positionX = CGEventGetDoubleValueField(event, kCGEventGestureSwipePositionX);
+    return fabs(progress - kMinimalProgress) < 1e-9 && fabs(positionX - 0.1) < 1e-6;
+}
+
 static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
     (void)proxy;
     (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (gTap) CGEventTapEnable(gTap, true);
+        CFMachPortRef tap = atomic_load(&gTap);
+        if (tap) CGEventTapEnable(tap, true);
         // Anything posted while the tap was disabled never reaches us.
         atomic_store(&gSyntheticToPass, 0);
         return event;
@@ -400,8 +417,12 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
         atomic_compare_exchange_strong(&gSyntheticToPass, &pending, 0);
     }
 
-    // On macOS 27 our own swipes re-enter the tap with sourcePid == 0, so count them out.
-    if (isGestureEvent) {
+    // Our own swipes must pass. They can re-enter the tap with sourcePid == 0, so they are counted out.
+    // Only an event that is ours may use up the count: a real swipe that arrives during our burst must
+    // still be suppressed. Ours carry our pid, or the exact progress and position that `post_modern` sets.
+    // The companion gesture events carry nothing of their own, so any of them counts, as before: one that
+    // slips through has no effect on its own.
+    if (isGestureEvent && is_own_synthetic(event, eventType)) {
         pending = atomic_load(&gSyntheticToPass);
         while (pending > 0) {
             // On failure `pending` gets the current count, and the loop tries again.
@@ -464,20 +485,79 @@ static CGEventRef tap_callback(CGEventTapProxy proxy, CGEventType type, CGEventR
     return event;
 }
 
-static void *gesture_tap_thread(void *context) {
-    CFRunLoopSourceRef source = (CFRunLoopSourceRef)context;
-    pthread_setname_np("com.cnrad.interspace.gestures");
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-    CFRelease(source);
-    CGEventTapEnable(gTap, true);
+/// What a tap thread runs. The thread owns one reference to the tap and to its source, and drops them
+/// when its run loop ends: that is when the tap is invalidated (see `ds_tap_remove`).
+typedef struct {
+    CFMachPortRef tap;
+    CFRunLoopSourceRef source;
+    const char *name;
+} TapThread;
+
+static void *tap_thread(void *context) {
+    TapThread *job = (TapThread *)context;
+    pthread_setname_np(job->name);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), job->source, kCFRunLoopCommonModes);
+    CGEventTapEnable(job->tap, true);
+    // Returns when the source is gone, which happens when the tap is invalidated.
     CFRunLoopRun();
+    CFRelease(job->source);
+    CFRelease(job->tap);
+    free(job);
     return NULL;
 }
 
+/// Starts `tap` on a new thread. Takes over the reference to `tap` on success and on failure.
+static bool start_tap_thread(CFMachPortRef tap, const char *name) {
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+    TapThread *job = source ? calloc(1, sizeof(TapThread)) : NULL;
+    if (!job) {
+        if (source) CFRelease(source);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        return false;
+    }
+    job->tap = tap;
+    job->source = source;
+    job->name = name;
+
+    pthread_t thread;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    // The input of the user, in every app, waits for this thread.
+    pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
+    int failed = pthread_create(&thread, &attributes, tap_thread, job);
+    pthread_attr_destroy(&attributes);
+    if (failed) {
+        CFRelease(source);
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        free(job);
+        return false;
+    }
+    return true;
+}
+
+static bool tap_is_alive(CFMachPortRef tap) {
+    return tap && CFMachPortIsValid(tap);
+}
+
+/// Invalidates the tap, which ends its thread, and drops the global reference.
+static void remove_tap(_Atomic(CFMachPortRef) *slot) {
+    CFMachPortRef tap = atomic_exchange(slot, NULL);
+    if (tap) {
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
+}
+
 bool ds_tap_install(void) {
-    if (gTap) {
+    if (tap_is_alive(atomic_load(&gTap))) {
         return true;
     }
+    remove_tap(&gTap);
+    gOwnPid = getpid();
+    pthread_once(&gAugmentationOnce, read_os_version);
 
     CGEventMask mask = (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
     CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
@@ -485,35 +565,36 @@ bool ds_tap_install(void) {
     if (!tap) {
         return false;
     }
-
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
-    if (!source) {
-        CFRelease(tap);
-        return false;
-    }
-    gTap = tap;
-
-    pthread_t thread;
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    // The gestures of the user, in every app, wait for this thread.
-    pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-    int failed = pthread_create(&thread, &attributes, gesture_tap_thread, (void *)source);
-    pthread_attr_destroy(&attributes);
-    if (failed) {
-        CFRelease(source);
-        CFRelease(tap);
-        gTap = NULL;
+    // One reference for the global, one for the thread.
+    CFRetain(tap);
+    atomic_store(&gTap, tap);
+    atomic_store(&gSyntheticToPass, 0);
+    atomic_store(&gTracking, false);
+    if (!start_tap_thread(tap, "com.maximusregent.hyperspace.gestures")) {
+        remove_tap(&gTap);
         return false;
     }
 
-    gNaturalScrolling = -1;
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gNaturalScrolling,
-                                    natural_scrolling_changed,
-                                    CFSTR("SwipeScrollDirectionDidChangeNotification"), NULL,
-                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    atomic_store(&gNaturalScrolling, -1);
+    // Once: a second observer for the same callback would only do the same work twice.
+    if (!gNaturalScrollingObserved) {
+        gNaturalScrollingObserved = true;
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gNaturalScrolling,
+                                        natural_scrolling_changed,
+                                        CFSTR("SwipeScrollDirectionDidChangeNotification"), NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
     return true;
+}
+
+bool ds_tap_is_alive(void) {
+    return tap_is_alive(atomic_load(&gTap));
+}
+
+void ds_tap_remove(void) {
+    atomic_store(&gTracking, false);
+    atomic_store(&gSyntheticToPass, 0);
+    remove_tap(&gTap);
 }
 
 void ds_tap_set_suppress(bool suppress) {
@@ -531,8 +612,8 @@ void ds_tap_set_suppress(bool suppress) {
 static const CGEventFlags kShortcutModifiers =
     kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
-static CFMachPortRef gKeyTap = NULL;
-static DSKeyHandler gKeyHandler = NULL;
+static _Atomic(CFMachPortRef) gKeyTap = NULL;
+static _Atomic(DSKeyHandler) gKeyHandler = NULL;
 static atomic_bool gKeysEnabled = false;
 // Index 0 is left, 1 is right, as in DSDirection.
 static atomic_int gKeyCode[2] = {-1, -1};
@@ -545,7 +626,8 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
     (void)refcon;
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (gKeyTap) CGEventTapEnable(gKeyTap, true);
+        CFMachPortRef tap = atomic_load(&gKeyTap);
+        if (tap) CGEventTapEnable(tap, true);
         return event;
     }
     if (type != kCGEventKeyDown && type != kCGEventKeyUp) {
@@ -575,29 +657,21 @@ static CGEventRef key_tap_callback(CGEventTapProxy proxy, CGEventType type, CGEv
         atomic_store(&gKeyHeld[direction], true);
         // A key that is held down sends the press again and again. Only the first one is a step.
         bool isRepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-        if (!isRepeat && gKeyHandler) {
-            gKeyHandler(direction == 0 ? DSDirectionLeft : DSDirectionRight);
+        DSKeyHandler handler = atomic_load(&gKeyHandler);
+        if (!isRepeat && handler) {
+            handler(direction == 0 ? DSDirectionLeft : DSDirectionRight);
         }
         return NULL;
     }
     return event;
 }
 
-static void *key_tap_thread(void *context) {
-    CFRunLoopSourceRef source = (CFRunLoopSourceRef)context;
-    pthread_setname_np("com.cnrad.interspace.keys");
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-    CFRelease(source);
-    CGEventTapEnable(gKeyTap, true);
-    CFRunLoopRun();
-    return NULL;
-}
-
 bool ds_keys_install(DSKeyHandler handler) {
-    if (gKeyTap) {
+    atomic_store(&gKeyHandler, handler);
+    if (tap_is_alive(atomic_load(&gKeyTap))) {
         return true;
     }
-    gKeyHandler = handler;
+    remove_tap(&gKeyTap);
 
     // Where key events enter the window server: before macOS reads them as its own shortcuts.
     CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
@@ -606,28 +680,23 @@ bool ds_keys_install(DSKeyHandler handler) {
     if (!tap) {
         return false;
     }
-    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
-    if (!source) {
-        CFRelease(tap);
-        return false;
-    }
-    gKeyTap = tap;
-
-    pthread_t thread;
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    // Key presses of the user wait for this thread.
-    pthread_attr_set_qos_class_np(&attributes, QOS_CLASS_USER_INTERACTIVE, 0);
-    int failed = pthread_create(&thread, &attributes, key_tap_thread, (void *)source);
-    pthread_attr_destroy(&attributes);
-    if (failed) {
-        CFRelease(source);
-        CFRelease(tap);
-        gKeyTap = NULL;
+    CFRetain(tap);
+    atomic_store(&gKeyTap, tap);
+    if (!start_tap_thread(tap, "com.maximusregent.hyperspace.keys")) {
+        remove_tap(&gKeyTap);
         return false;
     }
     return true;
+}
+
+bool ds_keys_is_alive(void) {
+    return tap_is_alive(atomic_load(&gKeyTap));
+}
+
+void ds_keys_remove(void) {
+    remove_tap(&gKeyTap);
+    atomic_store(&gKeyHeld[0], false);
+    atomic_store(&gKeyHeld[1], false);
 }
 
 void ds_keys_configure(bool enabled, int leftKeyCode, unsigned long long leftFlags,

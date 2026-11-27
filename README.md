@@ -1,127 +1,89 @@
-# Interspace
+<p align="center"><img src="assets/icon.png" width="128" alt="Hyperspace icon"></p>
 
-A fast, customizable space switcher for macOS.
+# Hyperspace
 
+A personal fork of [Interspace](https://github.com/cnrad/interspace) by cnrad, a fast space switcher for
+macOS. It replaces the slow macOS desktop-switch animation with one you choose, or with none. Hyperspace
+keeps the transition engine as it is and changes the design around it. It is signed with your own local
+identity.
 
-<video src="https://github.com/user-attachments/assets/443c510a-2e49-4f93-b2d6-de9025866159" controls muted aria-label="A three-finger swipe between desktops on a MacBook, shown with several Interspace transitions"></video>
+<img src="assets/settings.png" width="680" alt="The Hyperspace settings window">
 
-Switching desktops on macOS is slow. Unbearably slow. The slide animation scales with your display's refresh rate, so on a 120Hz ProMotion display it takes twice as long as at 60Hz: a full second from the swipe until the desktop you landed on is responsive. The slide looks finished well before that, but your clicks and keys go nowhere until it has settled. macOS has exactly one animation for this, and no options to change it.
+## Changes from Interspace
 
-Interspace is a small app that replaces that transition with one you choose, or with none at all. It follows your fingers, so one swipe can pass several desktops, and a key press in the middle of a transition starts the next one at once instead of being ignored.
+**Design**
+- **A new settings window.** Transitions are a grid of cards, each with a live preview, a short tagline,
+  and a clear selected state. Controls sit in grouped panels (Motion, Behavior) beside the grid instead
+  of below it, so the window is wide rather than tall.
+- **A live status header** with the app icon, a master on/off switch, and a status line: *Active ·
+  Lightweight*, *Waiting for permissions*, or *Off*.
+- **A permissions card inside the window.** It shows which of the two permissions are granted and has
+  Allow… buttons and a Relaunch button. In Interspace this was only in the menu bar menu.
+- **Open at login** is in the window too.
+- **A recapture button** in the window ("Recapture Spaces").
+- **A better menu bar menu:** a status header, a **Transition** submenu for switching quickly with no
+  window, and a "Needs Attention" section when something is missing.
+- **A new app icon**, drawn in code by `scripts/make-icon.swift`.
 
-## Install
+**Trust and signing**
+- **Signed with your own identity**, `Hyperspace Local Signing`. It is kept in its own keychain
+  (`~/Library/Keychains/hyperspace-signing.keychain-db`), so your login keychain is not touched.
+- **Hardened runtime**, which upstream does not use. Other code cannot be injected into the process
+  that holds your Accessibility and Screen Recording permissions.
+- **No network access.** The GitHub auto-updater is removed. To update, pull the source and rebuild
+  (see below).
+- **Its own bundle ID**, `com.maximusregent.hyperspace`. Its permissions and settings are separate from
+  Interspace's.
+- The upstream release was audited with REA before forking. See [docs/REA-AUDIT.md](docs/REA-AUDIT.md).
 
-You need macOS 14 or newer. The app runs on Apple silicon and Intel.
+## Download
 
-1. Download [Interspace.dmg](https://github.com/cnrad/interspace/releases/latest/download/Interspace.dmg).
-2. Open it and drag Interspace to Applications.
-   - macOS blocks opening the app, because it is downloaded from the web and not notarized by Apple. Click **Open Anyway** in System Settings > Privacy & Security.
+Each [release](../../releases) has `Hyperspace-<version>.zip`: a universal app (Apple silicon and Intel),
+signed with the `Hyperspace Local Signing` identity. Unzip it and drag `Hyperspace.app` to Applications.
 
-     <img src="assets/open-anyway.webp" width="600" alt="The Open Anyway button next to the message about Interspace.dmg in Privacy & Security">
-3. Open Interspace from Applications. macOS stops it, because the app is not notarized by Apple. Click **Done**.
-4. Open System Settings > Privacy & Security, scroll down to Security, and click **Open Anyway** next to the message about Interspace. Confirm with your password or Touch ID.
+The identity is self-signed, so the app is not notarized by Apple. The first time you open it, macOS stops
+it: open System Settings › Privacy & Security and click **Open Anyway**. On the Mac that has the signing
+identity, a downloaded release keeps the permissions of a local build, because the signature is the same.
 
-Steps 3 and 4 are necessary one time only.
-
-### Update
-
-Choose **Check for Updates…** in the menu bar menu. If there is a newer release, Interspace downloads it, installs it in the place of the old one, and opens again. Your permissions and settings stay.
-
-Interspace installs a download only if it has the same signature as the releases of this project and a newer version. If not, it changes nothing.
-
-### Permissions
-
-Only you can do this part. Allow Interspace in System Settings > Privacy & Security, in two places:
-
-| Permission | Why |
-|---|---|
-| Accessibility | To take the swipe before macOS does, and to tell the Dock to switch spaces |
-| Screen & System Audio Recording | To take the pictures of your desktops that the transition shows |
-
-Then choose **Relaunch Interspace** in its menu bar menu. Until both are allowed, Interspace does nothing and the normal macOS swipe works as before.
-
-Interspace sends nothing about you off your Mac. The only time it uses the network is when you choose **Check for Updates…**: it asks GitHub for the newest release, and downloads it if you agree.
-
-### Uninstall
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/cnrad/interspace/main/scripts/uninstall.sh | bash
-```
-
-This removes the app, its login item, its two permissions and its settings.
-
-### Build it from source
-
-If you do not want to run a downloaded app, build it on your Mac. An app that is built on the Mac it runs on is not stopped by Gatekeeper, so steps 3 and 4 above are not necessary. You need the Xcode Command Line Tools (the installer asks for them if they are missing).
+## Install or update
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/cnrad/interspace/main/scripts/install.sh | bash
+./scripts/install.sh
 ```
 
-Or ask your coding agent:
+The script makes the signing identity (only the first time), builds the app, signs it, installs
+`/Applications/Hyperspace.app`, and opens it. Then allow it in **System Settings › Privacy & Security**
+under **Accessibility** and **Screen & System Audio Recording**, and click **Relaunch** in the settings
+window. If the original Interspace is running, the script quits it, so the two apps don't both take the
+swipe.
 
-> Install Interspace from https://github.com/cnrad/interspace. Clone it, read `scripts/install.sh` before you run it, then run it. When it finishes, tell me which two permissions to turn on in System Settings and where.
+To take in upstream changes:
 
-The script gets the source into `~/.interspace`, builds it, makes a signing identity for your Mac, and puts `Interspace.app` in `/Applications`. Run the same command again to update: **Check for Updates…** tells you when there is a newer version, but a copy that you built has the signature of your Mac, so it does not replace itself with a download. The two permissions are the same as above.
+```sh
+git fetch upstream && git merge upstream/main && ./scripts/install.sh
+```
+
+Because the signature stays the same, your permissions survive rebuilds.
+
+To uninstall: `./scripts/uninstall.sh`. It removes the app, its login item, its permissions, its
+settings, and its signing keychain. The source folder is not touched.
 
 ## Transitions
 
 | Name | What it does |
 |---|---|
-| macOS Default | The standard transition. Interspace stays out of the way. |
+| macOS Default | Apple's own transition. Hyperspace stays out of the way. |
 | Instant | No animation. The next space is there at once. |
 | Lightweight | The screens slide and pull back slightly. |
 | Magnetic | The screen shrinks and moves aside. The next one moves in and grows. |
 | Prism | The spaces are the sides of a prism that turns. |
 | Stack | A pile of screens. One slides on top, or off again. |
 
-Open **Settings…** from the menu bar icon to choose one. Each has a small moving preview. The same window has:
-
-- **Speed:** how fast the transition finishes after you let go.
-- **Swipe sensitivity:** how far the screens move for the same finger travel. Set high, one swipe can pass several spaces.
-- **Dock and menu bar move with the space:** on, they are part of each screen. Off, they stay in place as in macOS.
-- **Rounded corners:** each screen gets the corner shape of your display.
-
-The macOS keyboard shortcuts for "move left a space" and "move right a space" use the chosen transition too.
-
-## How it works
-
-Interspace does not change macOS. The Dock still does every space switch.
-
-1. An event tap takes the system's swipe events before the Dock sees them, so the built-in animation never starts.
-2. Raw finger positions from the trackpad drive a full-screen overlay that shows pictures of your desktops.
-3. When you let go, Interspace posts a synthetic swipe that the Dock completes in about one frame, below the overlay.
-4. The overlay finishes its own animation and is removed when the real desktop below is ready.
-
-Quit Interspace and the normal macOS behaviour is back at once.
-
-## Limits
-
-- **Private macOS behaviour.** The trackpad data, the synthetic swipe, the list of spaces and one of the screen captures are not public API. A macOS update can break any of them. It is developed and tested on macOS 27 only.
-- **No Mac App Store, not notarized.** That is why macOS stops the downloaded app the first time, and you must allow it in Privacy & Security.
-- **A short screen freeze at launch.** macOS only draws the active space, so Interspace visits each space once behind a frozen picture to capture it. It takes about a second.
-- **A new desktop** shows your wallpaper the first time you swipe to it. Use **Capture All Spaces Again** in the menu to avoid that.
-- **Mission Control.** A swipe while Mission Control is open is not handled well.
-- **macOS asks again for Screen Recording** from time to time. That is system policy for every app that captures the screen.
-
-## Development
-
-```sh
-scripts/setup-signing.sh   # one time: a local signing identity, so permissions survive rebuilds
-scripts/bundle.sh          # builds build/Interspace.app
-scripts/dmg.sh             # builds build/Interspace.dmg, the universal download of a release
-```
-
-A release is `build/Interspace.dmg`, attached to a GitHub release with that exact file name. Each release must be signed with the same identity, or everyone must allow the two permissions again after an update. The app also refuses an update with a different signature: the one it accepts is in `Updater.swift`, and `scripts/dmg.sh` stops if the build does not have it. So keep a copy of `~/Library/Keychains/interspace-signing.keychain-db` and `~/.config/interspace/signing-keychain-password`.
-
-The tag of a release is the version in `Info.plist` with a `v` in front, for example `v0.2.0`. The app compares the two to know if a release is newer.
-
-Every tuning value is in `Sources/Interspace/Config.swift`. The math of each transition is in `TransitionMath.swift`, and both the real transition and its preview in the settings window use it.
+The tuning values for the gesture and the animation are in `Sources/Hyperspace/Config.swift`.
 
 ## Credits
 
-The synthetic swipe and its macOS 27 event format come from [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher) by jurplel (MIT).
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+The transition engine, gesture handling, and Dock integration are by
+[cnrad](https://github.com/cnrad/interspace) (MIT). `Sources/CDockSwipe/dockswipe.c` adapts code from
+[InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher) by jurplel (MIT). See
+[LICENSE](LICENSE).

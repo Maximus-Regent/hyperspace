@@ -1,7 +1,6 @@
 import AppKit
 import ApplicationServices
 import CDockSwipe
-import Combine
 import os
 import ServiceManagement
 
@@ -14,31 +13,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let settings = AppSettings.shared
     private let settingsWindow = SettingsWindowController()
-    private let updater = Updater()
-    private var settingsObserver: AnyCancellable?
+    private let status = AppStatus.shared
     private var hasAccessibility = false
     private var hasScreenRecording = false
     private var tapInstalled = false
     private var keyTapInstalled = false
     private var hasTrackpad = false
 
-    private let log = Logger(subsystem: "com.cnrad.interspace", category: "state")
+    private let log = Logger(subsystem: "com.maximusregent.hyperspace", category: "state")
     private var lastStatus = ""
     private var didCaptureSpaces = false
+    private var captureAttempts = 0
+    /// Accessibility was on at the last evaluation. When it comes back after it was taken away, the taps
+    /// made before are dead: macOS does not deliver to them again.
+    private var hadAccessibility = false
     /// The kind of image the spaces were captured as: with the Dock in it, or without.
     private var capturedWithDock: Bool?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // The notice comes before the value changes, so read it one step later.
-        settingsObserver = settings.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.evaluate()
-            }
+        settings.onActivationChange = { [weak self] in
+            DispatchQueue.main.async { self?.evaluate() }
         }
 
         setUpStatusItem()
-        updater.relaunch = { [weak self] in
-            self?.relaunch()
+        status.relaunch = { [weak self] in self?.relaunch() }
+        status.captureSpaces = { [weak self] in self?.captureSpaces() }
+        status.setOpensAtLogin = { [weak self] enabled in
+            self?.setOpensAtLogin(enabled)
+            self?.evaluate()
         }
 
         // Open at login is on by default. This runs one time, so a later choice in the menu stays.
@@ -62,7 +64,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         MultitouchMonitor.shared.onFrame = { [weak self] frame in
             self?.controller.handle(frame)
         }
+        MultitouchMonitor.shared.onRestart = { [weak self] in
+            self?.controller.inputWasReset()
+        }
+        MultitouchMonitor.shared.onDevicesChanged = { [weak self] in
+            guard let self else { return }
+            self.hasTrackpad = MultitouchMonitor.shared.start()
+            self.evaluate()
+        }
         hasTrackpad = MultitouchMonitor.shared.start()
+        MultitouchMonitor.shared.watchDevices()
 
         // Both prompts appear one time. The timer below sees the result.
         let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -94,27 +105,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hasScreenRecording = screenRecording
 
+        if hasAccessibility, !hadAccessibility, tapInstalled || keyTapInstalled {
+            // Taken away and given again: make new taps.
+            log.notice("accessibility came back, installing the event taps again")
+            ds_tap_remove()
+            ds_keys_remove()
+        }
+        hadAccessibility = hasAccessibility
+        tapInstalled = ds_tap_is_alive()
+        keyTapInstalled = ds_keys_is_alive()
         if hasAccessibility, !tapInstalled {
             tapInstalled = ds_tap_install()
         }
         if hasAccessibility, !keyTapInstalled {
             keyTapInstalled = SpaceShortcuts.install()
-            log.notice("keyboard tap installed: \(self.keyTapInstalled)")
+            if !keyTapInstalled { log.notice("keyboard tap could not be installed") }
         }
         if !hasTrackpad {
             hasTrackpad = MultitouchMonitor.shared.start()
         }
+        controller.swipeFingers = TrackpadGestures.spaceSwitchFingers()
 
         let active = settings.transition.isCustom && hasAccessibility && hasScreenRecording && tapInstalled && hasTrackpad
             && Spaces.isAvailable
-        let status = "active=\(active) transition=\(settings.transition.rawValue) accessibility=\(hasAccessibility) "
+        let summary = "active=\(active) transition=\(settings.transition.rawValue) accessibility=\(hasAccessibility) "
             + "screenRecording=\(hasScreenRecording) tap=\(tapInstalled) trackpad=\(hasTrackpad) spaces=\(Spaces.isAvailable)"
-        if status != lastStatus {
-            lastStatus = status
-            log.notice("\(status, privacy: .public)")
+        if summary != lastStatus {
+            lastStatus = summary
+            log.notice("\(summary, privacy: .public)")
         }
 
         controller.isEnabled = active
+        MultitouchMonitor.shared.setDeliveryEnabled(active && controller.swipeFingers != nil)
+        // Off and Instant draw nothing, so they keep no images.
+        controller.drawsTransitions = active && settings.transition.isDrawn
         // The images of the other spaces are of the wrong kind after this setting changes. Capture them again.
         if capturedWithDock != settings.dockMovesWithSpace {
             capturedWithDock = settings.dockMovesWithSpace
@@ -123,19 +147,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Instant draws nothing and needs no images. They are taken when a drawn transition is chosen.
         if active, settings.transition.isDrawn, !didCaptureSpaces, Config.captureSpacesAtLaunch {
             didCaptureSpaces = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.controller.captureAllSpaces()
-            }
+            captureAttempts = 0
+            captureSpacesAtLaunch()
         }
         ds_tap_set_suppress(active)
         // The keyboard shortcuts get the same transition as the swipe. Read again each time: the user can
         // change the shortcuts in System Settings.
         SpaceShortcuts.update(enabled: active && keyTapInstalled)
         statusItem?.button?.appearsDisabled = !active
+        status.update(
+            accessibility: hasAccessibility, screenRecording: hasScreenRecording, trackpad: hasTrackpad,
+            spaces: Spaces.isAvailable, gestureFilter: !hasAccessibility || tapInstalled, active: active,
+            opensAtLogin: opensAtLogin
+        )
         if let statusItem, statusItem.isVisible != settings.showsMenuBarIcon {
             statusItem.isVisible = settings.showsMenuBarIcon
         }
         updatePolling()
+    }
+
+    /// The visit of all spaces cannot start during a swipe. Try again a few times, then leave it to the
+    /// swipes themselves, which capture each space they reach.
+    private func captureSpacesAtLaunch() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.controller.isEnabled, self.settings.transition.isDrawn else {
+                self?.didCaptureSpaces = false
+                return
+            }
+            if !self.controller.captureAllSpaces() {
+                self.captureAttempts += 1
+                if self.captureAttempts < 5 {
+                    self.captureSpacesAtLaunch()
+                }
+            }
+        }
     }
 
     private static let systemSettingsBundleID = "com.apple.systempreferences"
@@ -153,15 +198,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the displays and the menu call `evaluate` directly.
     private func updatePolling() {
         let settingsInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.systemSettingsBundleID
-        let needed = !isFullySetUp || settingsInFront
-        if needed, permissionTimer == nil {
-            let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.evaluate() }
-            timer.tolerance = 0.5
-            RunLoop.main.add(timer, forMode: .common)
-            permissionTimer = timer
-        } else if !needed, permissionTimer != nil {
+        // A missing permission or System Settings in front: the user is about to change something, so look
+        // often. A missing trackpad comes with a notice (`watchDevices`), and a key tap that cannot be made
+        // now will rarely work in 2 s: look rarely, so a Mac with no trackpad does not poll all day.
+        let interval: TimeInterval? = (!hasAccessibility || !hasScreenRecording || settingsInFront) ? 2
+            : (isFullySetUp ? nil : 30)
+        if permissionTimer?.timeInterval != interval {
             permissionTimer?.invalidate()
             permissionTimer = nil
+            if let interval {
+                let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.evaluate() }
+                timer.tolerance = interval / 4
+                RunLoop.main.add(timer, forMode: .common)
+                permissionTimer = timer
+            }
         }
     }
 
@@ -173,7 +223,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func didWake() {
-        // The contact callbacks can stop after sleep.
+        // The contact callbacks can stop after sleep. `start` registers again only when a device is not
+        // running or the devices changed.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self else { return }
             self.hasTrackpad = MultitouchMonitor.shared.start()
@@ -182,8 +233,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func screensChanged() {
+        // A display change does not change the trackpads: `watchDevices` reports those.
         controller.displaysChanged()
-        hasTrackpad = MultitouchMonitor.shared.start()
         evaluate()
     }
 
@@ -195,6 +246,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = MenuBarIcon.image()
         }
         let menu = NSMenu()
+        // The items say themselves when they can be used. With this on, AppKit would enable every item
+        // that has a target and an action, whatever `isEnabled` says.
+        menu.autoenablesItems = false
         menu.delegate = self
         item.menu = menu
         item.isVisible = settings.showsMenuBarIcon
@@ -227,22 +281,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         evaluate()
         menu.removeAllItems()
 
-        let enabled = NSMenuItem(title: "Enable", action: #selector(toggleEnabled), keyEquivalent: "")
+        menu.addItem(.sectionHeader(title: statusTitle))
+
+        let enabled = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
         enabled.target = self
         enabled.state = settings.transition.isCustom ? .on : .off
         menu.addItem(enabled)
 
+        // Quick switching, without the window.
+        let transitions = NSMenu()
+        for style in TransitionStyle.allCases {
+            let item = NSMenuItem(title: style.title, action: #selector(chooseTransition(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = settings.transition == style ? .on : .off
+            item.toolTip = style.detail
+            transitions.addItem(item)
+        }
+        let transitionItem = NSMenuItem(title: "Transition", action: nil, keyEquivalent: "")
+        transitionItem.submenu = transitions
+        menu.addItem(transitionItem)
+
         let open = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         open.target = self
         menu.addItem(open)
-
-        let update = actionItem(updater.menuTitle, #selector(checkForUpdates))
-        update.isEnabled = !updater.isBusy
-        menu.addItem(update)
         menu.addItem(.separator())
 
-        let capture = actionItem("Capture All Spaces Again", #selector(captureSpaces))
-        capture.isEnabled = controller.isEnabled
+        let capture = actionItem("Recapture All Spaces", #selector(captureSpaces))
+        capture.isEnabled = controller.drawsTransitions
         menu.addItem(capture)
 
         let login = actionItem("Open at Login", #selector(toggleOpensAtLogin))
@@ -269,15 +335,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !problems.isEmpty {
             menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: "Needs Attention"))
             problems.forEach(menu.addItem)
             if !hasAccessibility || !hasScreenRecording {
-                menu.addItem(actionItem("Relaunch Interspace", #selector(relaunch)))
+                menu.addItem(actionItem("Relaunch Hyperspace", #selector(relaunch)))
             }
         }
 
         menu.addItem(.separator())
-        let quit = NSMenuItem(title: "Quit Interspace", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Quit Hyperspace", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
+    }
+
+    /// The first line of the menu: what the app is doing right now.
+    private var statusTitle: String {
+        if !settings.transition.isCustom { return "Hyperspace · Off" }
+        if controller.isEnabled { return "Hyperspace · \(settings.transition.title)" }
+        return "Hyperspace · \(status.blocker ?? "Starting…")"
+    }
+
+    @objc private func chooseTransition(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let style = TransitionStyle(rawValue: raw) else { return }
+        settings.transition = style
+        evaluate()
     }
 
     private func actionItem(_ title: String, _ action: Selector) -> NSMenuItem {
@@ -305,6 +385,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             if enabled {
                 try SMAppService.mainApp.register()
+                // macOS can ask the user to allow it first. The switch would only flip back with no word.
+                if SMAppService.mainApp.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
             } else {
                 try SMAppService.mainApp.unregister()
             }
@@ -320,8 +404,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Asks first: with no icon there is no menu, so the user must know the way back before it goes.
     @objc private func hideFromMenuBar() {
         let alert = NSAlert()
-        alert.messageText = "Hide Interspace from the menu bar?"
-        alert.informativeText = "Interspace stays on. To get to its settings, open Interspace again "
+        alert.messageText = "Hide Hyperspace from the menu bar?"
+        alert.informativeText = "Hyperspace stays on. To get to its settings, open Hyperspace again "
             + "from Spotlight or the Applications folder. “Show in menu bar” there brings the icon back."
         alert.addButton(withTitle: "Hide")
         alert.addButton(withTitle: "Cancel")
@@ -336,10 +420,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.controller.captureAllSpaces(again: true)
         }
-    }
-
-    @objc private func checkForUpdates() {
-        updater.check()
     }
 
     @objc private func openSettings() {
@@ -365,8 +445,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configuration.createsNewApplicationInstance = true
         // Without this the new instance sees this one, takes itself for a duplicate, and exits.
         configuration.arguments = ["--replace"]
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, _ in
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
             DispatchQueue.main.async {
+                // Quit only when the new instance runs. If it did not open, this one keeps working.
+                guard let app, error == nil, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+                    self?.log.error("relaunch failed: \(error?.localizedDescription ?? "no new instance", privacy: .public)")
+                    let alert = NSAlert()
+                    alert.messageText = "Hyperspace couldn’t relaunch"
+                    alert.informativeText = error?.localizedDescription ?? "Quit Hyperspace and open it again."
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                    return
+                }
                 NSApp.terminate(nil)
             }
         }

@@ -3,19 +3,19 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Interspace</string>
+    <string>Hyperspace</string>
     <key>CFBundleDisplayName</key>
-    <string>Interspace</string>
+    <string>Hyperspace</string>
     <key>CFBundleIdentifier</key>
-    <string>com.cnrad.interspace</string>
+    <string>com.maximusregent.hyperspace</string>
     <key>CFBundleExecutable</key>
-    <string>Interspace</string>
+    <string>Hyperspace</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.0.0-hs1</string>
     <key>CFBundleVersion</key>
     <string>2</string>
     <key>LSMinimumSystemVersion</key>

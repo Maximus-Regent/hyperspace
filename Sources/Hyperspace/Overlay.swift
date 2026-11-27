@@ -20,7 +20,7 @@ private final class Card {
     private let patch = CALayer()
     private let dim = CALayer()
 
-    var isPresent = false
+    private var isPresent = false
     private var patchFrame = CGRect.zero
 
     init() {
@@ -80,12 +80,20 @@ private final class Card {
         }
     }
 
+    /// A hidden card needs its new position only when it shows again.
+    func shows(within range: Bool) -> Bool {
+        let hidden = !isPresent || !range
+        if container.isHidden != hidden { container.isHidden = hidden }
+        return !hidden
+    }
+
     func setDim(_ amount: CGFloat) {
         dim.opacity = Float(amount)
     }
 
     func setShadow(_ amount: CGFloat) {
-        container.shadowOpacity = Float(amount)
+        let opacity = Float(amount)
+        if container.shadowOpacity != opacity { container.shadowOpacity = opacity }
     }
 
     private func layoutPatch() {
@@ -109,6 +117,8 @@ final class Overlay {
 
     private let cards = (0..<(reach * 2 + 1)).map { _ in Card() }
     private var size = CGSize.zero
+    private var cornerRadius: CGFloat?
+    private var lastProgress: CGFloat?
 
     private(set) var isVisible = false
 
@@ -121,7 +131,9 @@ final class Overlay {
     private var loaderLayer: CALayer?
 
     /// The transition to draw. Set it before `setCards`.
-    var style = TransitionStyle.lightweight
+    var style = TransitionStyle.lightweight {
+        didSet { if style != oldValue { lastProgress = nil } }
+    }
 
     /// True: each screen has the corner shape of the display. False: square corners. Set it before `attach(to:)`.
     var roundsCorners = true
@@ -140,6 +152,12 @@ final class Overlay {
         belowDock
             ? NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.dockWindow)) - 1)
             : NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+    }
+
+    /// The controller drops the overlay when no drawn transition is chosen. Its window must go with it:
+    /// a window that is only ordered out stays in WindowServer for as long as the app runs.
+    deinit {
+        panel.close()
     }
 
     init() {
@@ -228,6 +246,7 @@ final class Overlay {
     /// `content` gives the screen at a number of steps from the current space: 0 is the current space,
     /// -1 the space to its left, +1 the space to its right.
     func setCards(_ content: (_ offset: Int) -> CardContent) {
+        lastProgress = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, card) in cards.enumerated() {
@@ -239,6 +258,10 @@ final class Overlay {
     /// Draws the transition. `progress` 0 shows the current space, +1 the next space, -1 the previous space.
     /// In every style the picture at 0 is the current space at full size, so the hand-off to the live desktop is exact.
     func render(progress: CGFloat) {
+        guard progress != lastProgress else { return }
+        lastProgress = progress
+        let start = Perf.now
+        defer { Perf.us("render", since: start) }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         switch style {
@@ -256,13 +279,10 @@ final class Overlay {
         // The gap is constant. At rest the next screen is one gap past the edge of the display.
         let spacing = size.width * scale + Config.gap
 
-        root.sublayerTransform = CATransform3DIdentity
         for (index, card) in cards.enumerated() {
             let offset = CGFloat(index - Self.reach) - progress
             let layer = card.container
-            layer.isHidden = !card.isPresent || abs(offset) > 1.05
-            layer.opacity = 1
-            layer.zPosition = 0
+            guard card.shows(within: abs(offset) <= 1.05) else { continue }
             layer.position = CGPoint(x: size.width / 2 + offset * spacing, y: size.height / 2)
             layer.transform = CATransform3DMakeScale(scale, scale, 1)
             card.setDim(TransitionMath.dim(offCentre: abs(offset)))
@@ -275,14 +295,11 @@ final class Overlay {
     private func renderMagnetic(_ progress: CGFloat) {
         let gap = Config.gap / max(size.width, 1)
 
-        root.sublayerTransform = CATransform3DIdentity
         for (index, card) in cards.enumerated() {
             let offset = CGFloat(index - Self.reach) - progress
             let layer = card.container
             // One full step away, a screen is already off the display.
-            layer.isHidden = !card.isPresent || abs(offset) > 1.02
-            layer.opacity = 1
-            layer.zPosition = 0
+            guard card.shows(within: abs(offset) <= 1.02) else { continue }
             layer.position = CGPoint(
                 x: size.width / 2 + TransitionMath.magneticPosition(offset: offset, gap: gap) * size.width,
                 y: size.height / 2
@@ -298,16 +315,13 @@ final class Overlay {
     /// one slides off to the right. A screen on the pile does not move: it only gets a little smaller and
     /// darker as another screen covers it.
     private func renderStack(_ progress: CGFloat) {
-        root.sublayerTransform = CATransform3DIdentity
         // The cards are in the layer tree in the order of the spaces, so a later space is always on top
         // of an earlier one. That is the order of the pile.
         for (index, card) in cards.enumerated() {
             let offset = CGFloat(index - Self.reach) - progress
             let layer = card.container
             // More than one step off the display, or with a full card on top of the card on top of it.
-            layer.isHidden = !card.isPresent || offset > 1.02 || offset < -1
-            layer.opacity = 1
-            layer.zPosition = 0
+            guard card.shows(within: offset <= 1.02 && offset >= -1) else { continue }
             layer.position = CGPoint(
                 x: size.width / 2 + TransitionMath.stackSlide(offset: offset) * size.width, y: size.height / 2
             )
@@ -329,14 +343,11 @@ final class Overlay {
         // point of that layer, and AppKit puts the anchor of a view's layer in a corner.
         var perspective = CATransform3DIdentity
         perspective.m34 = -1 / (Config.hexPerspective * width)
-        root.sublayerTransform = CATransform3DIdentity
 
         for (index, card) in cards.enumerated() {
             let offset = CGFloat(index - Self.reach) - progress
             let layer = card.container
-            layer.isHidden = !card.isPresent || abs(offset) > 1.4
-            layer.opacity = 1
-            layer.zPosition = 0
+            guard card.shows(within: abs(offset) <= 1.4) else { continue }
             layer.position = CGPoint(x: size.width / 2, y: size.height / 2)
             // Out to the side of the prism, around the axis, then back to where the axis is.
             var transform = CATransform3DMakeTranslation(0, 0, apothem)
@@ -350,9 +361,13 @@ final class Overlay {
 
     /// Sizes the window and the layers for a screen. Does not show the window.
     func attach(to screen: NSScreen) {
-        panel.setFrame(screen.frame, display: false)
-        size = screen.frame.size
+        let frame = screen.frame
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
         let radius = roundsCorners ? Self.cornerRadius(of: screen) : 0
+        guard size != frame.size || cornerRadius != radius else { return }
+        size = frame.size
+        cornerRadius = radius
+        lastProgress = nil
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)

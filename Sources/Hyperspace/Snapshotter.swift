@@ -1,4 +1,5 @@
 import AppKit
+import Compression
 import ScreenCaptureKit
 
 /// A full-screen image of one space.
@@ -12,7 +13,13 @@ struct Snapshot {
     /// False when the image stops below the Dock: it has no Dock, no menu bar and no island.
     /// The overlay must then be below the Dock too, so the real ones show on top of it.
     var includesDock = true
+    /// When the capture began. Waiting for the island must not make an old image fresh.
+    var capturedAt = CACurrentMediaTime()
 
+    /// Bytes of pixels this keeps in memory.
+    var byteCount: Int {
+        image.bytesPerRow * image.height + (patch.map { $0.bytesPerRow * $0.height } ?? 0)
+    }
 }
 
 /// A snapshot that uses less memory: the same pixels, compressed with no loss. Use from any thread.
@@ -33,21 +40,30 @@ struct PackedSnapshot {
     private let patch: CGImage?
     private let patchFrame: CGRect
     let includesDock: Bool
+    private let capturedAt: CFTimeInterval
 
     /// Bytes in memory, and bytes of the image this was made from.
-    var byteCount: Int { data.length }
+    var byteCount: Int { data.length + (patch.map { $0.bytesPerRow * $0.height } ?? 0) }
     var fullByteCount: Int { bytesPerRow * height }
 
     /// Nil when the pixels cannot be read, or when the result is not much smaller.
     init?(_ snapshot: Snapshot) {
         let image = snapshot.image
-        guard let colorSpace = image.colorSpace,
-              let pixels = image.dataProvider?.data as NSData?,
-              pixels.length >= image.bytesPerRow * image.height,
-              let compressed = try? pixels.compressed(using: .lz4),
-              compressed.length * 4 < pixels.length * 3
+        let size = image.bytesPerRow * image.height
+        let limit = size - size / 4
+        guard let colorSpace = image.colorSpace, let pixels = image.dataProvider?.data,
+              CFDataGetLength(pixels) >= size, let source = CFDataGetBytePtr(pixels),
+              let buffer = malloc(limit)
         else { return nil }
-        data = compressed
+        let written = withExtendedLifetime(pixels) {
+            compression_encode_buffer(buffer.assumingMemoryBound(to: UInt8.self), limit, source, size, nil, COMPRESSION_LZ4)
+        }
+        // Give back the unused pages. A photo that does not fit in the budget stays uncompressed.
+        guard written > 0, written < limit, let trimmed = realloc(buffer, written) else {
+            free(buffer)
+            return nil
+        }
+        data = NSData(bytesNoCopy: trimmed, length: written, freeWhenDone: true)
         width = image.width
         height = image.height
         bitsPerComponent = image.bitsPerComponent
@@ -60,20 +76,32 @@ struct PackedSnapshot {
         patch = snapshot.patch
         patchFrame = snapshot.patchFrame
         includesDock = snapshot.includesDock
+        capturedAt = snapshot.capturedAt
     }
 
     /// The snapshot this was made from, with the same pixels. About 15 ms for a full-screen image.
     func unpacked() -> Snapshot? {
-        guard let pixels = try? data.decompressed(using: .lz4),
-              pixels.length >= bytesPerRow * height,
-              let provider = CGDataProvider(data: pixels),
+        let size = fullByteCount
+        guard let buffer = malloc(size) else { return nil }
+        let written = withExtendedLifetime(data) {
+            compression_decode_buffer(
+                buffer.assumingMemoryBound(to: UInt8.self), size, data.bytes.assumingMemoryBound(to: UInt8.self),
+                data.length, nil, COMPRESSION_LZ4
+            )
+        }
+        guard written == size else {
+            free(buffer)
+            return nil
+        }
+        let pixels = NSData(bytesNoCopy: buffer, length: size, freeWhenDone: true)
+        guard let provider = CGDataProvider(data: pixels),
               let image = CGImage(
                   width: width, height: height, bitsPerComponent: bitsPerComponent, bitsPerPixel: bitsPerPixel,
                   bytesPerRow: bytesPerRow, space: colorSpace, bitmapInfo: bitmapInfo, provider: provider,
                   decode: nil, shouldInterpolate: shouldInterpolate, intent: intent
               )
         else { return nil }
-        return Snapshot(image: image, patch: patch, patchFrame: patchFrame, includesDock: includesDock)
+        return Snapshot(image: image, patch: patch, patchFrame: patchFrame, includesDock: includesDock, capturedAt: capturedAt)
     }
 
     /// True when both are the same stored data, not only equal data.
@@ -82,10 +110,10 @@ struct PackedSnapshot {
     }
 }
 
-/// Captures displays with ScreenCaptureKit. Use from the main thread.
+/// Captures displays. Use from the main thread.
 ///
 /// Two captures run at the same time, because no single one gives the right image:
-/// - a capture of the screen rectangle has window shadows, but also the island around the camera;
+/// - a capture of the screen (window list) has window shadows, but also the island around the camera;
 /// - a capture with a window filter can leave the island out, but has no window shadows.
 /// The first is the image. A small piece of the second covers the island.
 final class Snapshotter {
@@ -98,14 +126,42 @@ final class Snapshotter {
     private var islandWindows: [SCWindow] = []
     /// Windows of this app that are on screen (the overlay).
     private var ownWindows: [SCWindow] = []
-    private var waiters: [CGDirectDisplayID: [(Snapshot?) -> Void]] = [:]
-    /// The capture that runs for each display. A result with a different number is from a capture that
-    /// was given up, and it is ignored.
-    private var running: [CGDirectDisplayID: Int] = [:]
+    /// What a capture is for. Callers share a running capture only when they ask for the same thing:
+    /// the same display, the same space, and the same kind of image.
+    private struct CaptureKey: Hashable {
+        let displayID: CGDirectDisplayID
+        let includeDock: Bool
+        /// The space the caller believes is on screen. Nil: any.
+        let spaceID: UInt64?
+    }
+
+    /// The images of one capture that are in so far. Removed when the capture ends or is given up, so a
+    /// late answer from the capture service has nowhere to keep its image.
+    private final class Request {
+        let key: CaptureKey
+        var waiters: [(Snapshot?) -> Void]
+        var timeout: Timer?
+        var screenImage: CGImage?
+        var patch: CGImage?
+        let started = CACurrentMediaTime()
+        init(key: CaptureKey, completion: @escaping (Snapshot?) -> Void) {
+            self.key = key
+            waiters = [completion]
+        }
+    }
+
+    private var requests: [Int: Request] = [:]
     private var lastCaptureNumber = 0
     /// A capture takes much less than 0.1 s. The capture service can stop answering, and then the
     /// callers must not wait with no end.
     private static let captureTimeout: Double = 2
+
+    /// A finished capture cancels its deadline, so it does not wake the app two seconds later.
+    private static func deadline(_ expired: @escaping () -> Void) -> Timer {
+        let timer = Timer(timeInterval: captureTimeout, repeats: false) { _ in expired() }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
 
     /// Loads the display and window lists. It is slow, so do it before the first swipe.
     func refreshDisplays(_ completion: (() -> Void)? = nil) {
@@ -125,35 +181,39 @@ final class Snapshotter {
         }
     }
 
-    /// Captures one display. Calls made while a capture of the same display runs share its result.
+    /// Captures one display. Calls made while a capture of the same kind runs share its result.
     ///
     /// With `includeDock` false the image has only what is below the Dock. If that is not possible,
     /// the result is the full screen: look at `includesDock` of the snapshot.
-    func capture(screen: NSScreen, includeDock: Bool = true, completion: @escaping (Snapshot?) -> Void) {
-        let displayID = screen.displayID
-        if waiters[displayID] != nil {
-            waiters[displayID]?.append(completion)
+    /// `spaceID` is the space the caller expects to capture. It only keeps captures for different spaces apart.
+    func capture(
+        screen: NSScreen, includeDock: Bool = true, spaceID: UInt64? = nil, completion: @escaping (Snapshot?) -> Void
+    ) {
+        let key = CaptureKey(displayID: screen.displayID, includeDock: includeDock, spaceID: spaceID)
+        if let running = requests.values.first(where: { $0.key == key }) {
+            running.waiters.append(completion)
             return
         }
-        waiters[displayID] = [completion]
         lastCaptureNumber += 1
         let number = lastCaptureNumber
-        running[displayID] = number
+        let request = Request(key: key, completion: completion)
+        requests[number] = request
+        let displayID = key.displayID
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.captureTimeout) { [weak self] in
-            guard let self, self.running[displayID] == number else { return }
+        request.timeout = Self.deadline { [weak self] in
+            guard let self, self.requests[number] != nil else { return }
             // The display and window lists can be the cause, so the next capture loads them again.
             self.displays[displayID] = nil
-            self.finish(displayID, nil, number)
+            self.finish(number, nil)
         }
 
         if includeDock {
             captureScreen(screen, number)
         } else {
             captureBelowDock(screen: screen) { [weak self] snapshot in
-                guard let self, self.running[displayID] == number else { return }
+                guard let self, self.requests[number] != nil else { return }
                 if let snapshot {
-                    self.finish(displayID, snapshot, number)
+                    self.finish(number, snapshot)
                 } else {
                     self.captureScreen(screen, number)
                 }
@@ -164,107 +224,96 @@ final class Snapshotter {
     /// The full screen, as it looks.
     private func captureScreen(_ screen: NSScreen, _ number: Int) {
         let displayID = screen.displayID
-        let scale = screen.backingScaleFactor
-        let islandFrame = Self.islandFrame(on: screen)
-        if let display = displays[displayID] {
-            run(display: display, scale: scale, islandFrame: islandFrame, number: number)
-        } else {
-            refreshDisplays { [weak self] in
-                guard let self else { return }
-                if let display = self.displays[displayID] {
-                    self.run(display: display, scale: scale, islandFrame: islandFrame, number: number)
-                } else {
-                    self.finish(displayID, nil, number)
-                }
-            }
+        let region = Self.islandRegion(on: screen)
+        guard let windowListImage = Self.windowListImage else {
+            finish(number, nil)
+            return
         }
-    }
+        var outstanding = 1
 
-    private func run(display: SCDisplay, scale: CGFloat, islandFrame: CGRect?, number: Int) {
-        let displayID = display.displayID
-        let group = DispatchGroup()
-        var screenImage: CGImage?
-        var filteredImage: CGImage?
-
-        var needsFiltered = true
-        if #available(macOS 15.2, *) {
-            needsFiltered = islandFrame != nil && !islandWindows.isEmpty
-            group.enter()
-            SCScreenshotManager.captureImage(in: display.frame) { image, _ in
-                DispatchQueue.main.async {
-                    screenImage = image
-                    group.leave()
-                }
-            }
-        }
-
-        if needsFiltered {
-            let filter = SCContentFilter(display: display, excludingWindows: islandWindows)
-            let configuration = filteredConfiguration(for: display, scale: scale)
-            group.enter()
-            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in
-                DispatchQueue.main.async {
-                    filteredImage = image
-                    group.leave()
-                }
-            }
-        }
-
-        group.notify(queue: .main) { [weak self] in
-            guard let self else { return }
-            guard let image = screenImage ?? filteredImage else {
-                // The display and window lists can be stale after a display change.
+        // A timeout drops both partial images. The callbacks only hold the request number.
+        let done: () -> Void = { [weak self] in
+            outstanding -= 1
+            guard outstanding == 0, let self, let request = self.requests[number] else { return }
+            guard let image = request.screenImage else {
                 self.displays[displayID] = nil
-                self.finish(displayID, nil, number)
+                self.finish(number, nil)
                 return
             }
-            var snapshot = Snapshot(image: image)
-            if screenImage != nil, let filteredImage, let islandFrame {
-                Self.addPatch(to: &snapshot, from: filteredImage, islandFrame: islandFrame, scale: scale)
+            self.finish(number, Snapshot(
+                image: image, patch: request.patch, patchFrame: region?.frame ?? .zero, capturedAt: request.started
+            ))
+        }
+
+        // The window list preserves shadows. SCScreenshotManager.captureImage(in:) leaks a full-screen
+        // IOSurface per call on macOS 27.
+        let bounds = CGDisplayBounds(displayID)
+        Self.captureQueue.async { [weak self] in
+            let onScreenOnly: UInt32 = 1 << 0
+            let start = Perf.now
+            let image = windowListImage(bounds, onScreenOnly, 0, 0)?.takeRetainedValue()
+            Perf.ms("windowlist.screen", since: start)
+            DispatchQueue.main.async {
+                self?.requests[number]?.screenImage = image
+                done()
             }
-            self.finish(displayID, snapshot, number)
+        }
+        guard let region else { return }
+        outstanding += 1
+        // The full screen can be captured while ScreenCaptureKit looks for the island window.
+        let addPatch = { [weak self] in
+            guard let self, self.requests[number] != nil else { return }
+            guard let display = self.displays[displayID] else {
+                // The patch needs the display list. The full-screen image does not: keep it, with no patch.
+                done()
+                return
+            }
+            guard !self.islandWindows.isEmpty else {
+                done()
+                return
+            }
+            self.capturePatch(display: display, excluding: self.islandWindows, region: region) { [weak self] image in
+                self?.requests[number]?.patch = image
+                done()
+            }
+        }
+        if displays[displayID] == nil {
+            refreshDisplays(addPatch)
+        } else {
+            addPatch()
         }
     }
 
-    private func filteredConfiguration(for display: SCDisplay, scale: CGFloat) -> SCStreamConfiguration {
-        let configuration = SCStreamConfiguration()
-        configuration.width = Int((CGFloat(display.width) * scale).rounded())
-        configuration.height = Int((CGFloat(display.height) * scale).rounded())
-        configuration.showsCursor = false
-        configuration.captureResolution = .best
-        // Wide gamut, so the snapshot matches the live desktop on a P3 panel.
-        configuration.colorSpaceName = CGColorSpace.displayP3
-        return configuration
+    private struct PatchRegion {
+        let frame: CGRect
+        let sourceRect: CGRect
+        let size: CGSize
+        let crop: CGRect
     }
 
-    private static func addPatch(to snapshot: inout Snapshot, from filtered: CGImage, islandFrame: CGRect, scale: CGFloat) {
-        let pixels = CGRect(
-            x: islandFrame.minX * scale, y: islandFrame.minY * scale,
-            width: islandFrame.width * scale, height: islandFrame.height * scale
-        ).integral
-        guard let crop = filtered.cropping(to: pixels) else { return }
-        // A cropped image keeps the whole image it was cut from in memory: one more full screen for each
-        // snapshot. The copy has only its own pixels.
-        snapshot.patch = Self.copy(of: crop) ?? crop
-        snapshot.patchFrame = CGRect(
-            x: pixels.minX / scale, y: pixels.minY / scale,
-            width: pixels.width / scale, height: pixels.height / scale
-        )
-    }
-
-    /// The same pixels in memory of their own.
-    private static func copy(of image: CGImage) -> CGImage? {
-        guard let colorSpace = image.colorSpace, colorSpace.model == .rgb, image.bitsPerComponent == 8,
-              let context = CGContext(
-                  data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-              )
-        else { return nil }
-        context.interpolationQuality = .none
-        context.setBlendMode(.copy)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        return context.makeImage()
+    private func capturePatch(
+        display: SCDisplay, excluding windows: [SCWindow], region: PatchRegion, completion: @escaping (CGImage?) -> Void
+    ) {
+        // Capturing only these pixels avoids a second full-screen surface and a bitmap copy on the main thread.
+        Self.patchQueue.async {
+            let filter = SCContentFilter(display: display, excludingWindows: windows)
+            let configuration = SCStreamConfiguration()
+            configuration.sourceRect = region.sourceRect
+            configuration.width = Int(region.size.width)
+            configuration.height = Int(region.size.height)
+            configuration.showsCursor = false
+            configuration.captureResolution = .best
+            configuration.colorSpaceName = CGColorSpace.displayP3
+            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, _ in
+                let patch: CGImage?
+                if let image, image.width == Int(region.size.width), image.height == Int(region.size.height) {
+                    patch = region.crop == CGRect(origin: .zero, size: region.size) ? image : image.cropping(to: region.crop)
+                } else {
+                    patch = nil
+                }
+                DispatchQueue.main.async { completion(patch) }
+            }
+        }
     }
 
     // MARK: - Capture below the overlay
@@ -280,21 +329,24 @@ final class Snapshotter {
 
     // MARK: - Capture below the Dock
 
-    private static let captureQueue = DispatchQueue(label: "com.cnrad.interspace.capture", qos: .userInteractive, autoreleaseFrequency: .workItem)
+    private static let captureQueue = DispatchQueue(label: "com.maximusregent.hyperspace.capture", qos: .userInteractive, autoreleaseFrequency: .workItem)
+    // The filter and the window list can start together. Submitting the filter also takes time.
+    private static let patchQueue = DispatchQueue(label: "com.maximusregent.hyperspace.patch", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private static let dockBundleID = "com.apple.dock"
     private static let dockWindowLayer = Int(CGWindowLevelForKey(.dockWindow))
 
     /// Everything below the Dock window, window shadows included. The menu bar and the island are above
     /// the Dock, so they are not in the image either. Nil when the Dock has no window on screen.
     func captureBelowDock(screen: NSScreen, completion: @escaping (Snapshot?) -> Void) {
+        let started = CACurrentMediaTime()
         let bounds = CGDisplayBounds(screen.displayID)
-        let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: Self.dockBundleID).first?.processIdentifier
         Self.captureQueue.async {
+            let dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: Self.dockBundleID).first?.processIdentifier
             let onScreenBelowWindow: UInt32 = 1 << 2
             var snapshot: Snapshot?
             if let dockPID, let window = Self.dockWindow(ownedBy: dockPID, on: bounds),
-               let image = Self.windowListImage?(bounds, onScreenBelowWindow, window, 0)?.takeRetainedValue() {
-                snapshot = Snapshot(image: image, includesDock: false)
+               let image = Perf.timed("windowlist.belowDock", { Self.windowListImage?(bounds, onScreenBelowWindow, window, 0)?.takeRetainedValue() }) {
+                snapshot = Snapshot(image: image, includesDock: false, capturedAt: started)
             }
             DispatchQueue.main.async {
                 completion(snapshot)
@@ -305,19 +357,19 @@ final class Snapshotter {
     /// The window the Dock draws itself in. The order of windows is the same on all displays, so a Dock
     /// window on a different display is also a correct limit for this one.
     private static func dockWindow(ownedBy pid: pid_t, on bounds: CGRect) -> UInt32? {
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as NSArray? else {
             return nil
         }
         var onDisplay: UInt32?
         var anywhere: UInt32?
         // The list goes from front to back. The last match is the lowest, so no Dock window is below it.
-        for window in windows {
-            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  (window[kCGWindowLayer as String] as? NSNumber)?.intValue == dockWindowLayer,
-                  let number = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        for case let window as NSDictionary in windows {
+            guard (window[kCGWindowOwnerPID] as? NSNumber)?.int32Value == pid,
+                  (window[kCGWindowLayer] as? NSNumber)?.intValue == dockWindowLayer,
+                  let number = (window[kCGWindowNumber] as? NSNumber)?.uint32Value
             else { continue }
             anywhere = number
-            if let frame = (window[kCGWindowBounds as String] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
+            if let frame = (window[kCGWindowBounds] as? NSDictionary).flatMap({ CGRect(dictionaryRepresentation: $0) }),
                frame.intersects(bounds) {
                 onDisplay = number
             }
@@ -325,7 +377,7 @@ final class Snapshotter {
         return onDisplay ?? anywhere
     }
 
-    private static let sampleQueue = DispatchQueue(label: "com.cnrad.interspace.sample", qos: .userInteractive, autoreleaseFrequency: .workItem)
+    private static let sampleQueue = DispatchQueue(label: "com.maximusregent.hyperspace.sample", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private static let sampleWidth = 96
     private static let sampleHeight = 60
 
@@ -338,8 +390,9 @@ final class Snapshotter {
             let nominalResolution: UInt32 = 1 << 4
             var sample: [UInt8]?
             if windowNumber > 0,
-               let image = Self.windowListImage?(bounds, onScreenBelowWindow, UInt32(windowNumber), nominalResolution)?
-                   .takeRetainedValue() {
+               let image = Perf.timed("windowlist.sample", {
+                   Self.windowListImage?(bounds, onScreenBelowWindow, UInt32(windowNumber), nominalResolution)?.takeRetainedValue()
+               }) {
                 var pixels = [UInt8](repeating: 0, count: Self.sampleWidth * Self.sampleHeight)
                 let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
                     guard let context = CGContext(
@@ -385,48 +438,78 @@ final class Snapshotter {
     /// Call `refreshDisplays` after the window is on screen and before this, so the window is known.
     /// `includesDock` says if that window is above the Dock. If it is not, the image has no island to cover.
     func captureBelow(windowNumber: Int, screen: NSScreen, includesDock: Bool = true, completion: @escaping (Snapshot?) -> Void) {
-        let displayID = screen.displayID
-        let scale = screen.backingScaleFactor
-        let onScreenBelowWindow: UInt32 = 1 << 2
-        guard windowNumber > 0,
-              let image = Self.windowListImage?(CGDisplayBounds(displayID), onScreenBelowWindow, UInt32(windowNumber), 0)?
-                  .takeRetainedValue()
-        else {
+        let started = CACurrentMediaTime()
+        let bounds = CGDisplayBounds(screen.displayID)
+        guard windowNumber > 0 else {
             completion(nil)
             return
         }
+        // The window list capture takes tens of milliseconds for a full screen: not on the main thread.
+        Self.captureQueue.async { [weak self] in
+            let onScreenBelowWindow: UInt32 = 1 << 2
+            let image = Perf.timed("windowlist.below") { Self.windowListImage?(bounds, onScreenBelowWindow, UInt32(windowNumber), 0)?.takeRetainedValue() }
+            DispatchQueue.main.async {
+                guard let self, let image else {
+                    completion(nil)
+                    return
+                }
+                let snapshot = Snapshot(image: image, includesDock: includesDock, capturedAt: started)
+                self.addIslandPatch(to: snapshot, screen: screen, completion: completion)
+            }
+        }
+    }
 
-        var snapshot = Snapshot(image: image, includesDock: includesDock)
-        guard includesDock, let islandFrame = Self.islandFrame(on: screen), !islandWindows.isEmpty, !ownWindows.isEmpty,
+    /// Holds a snapshot while the capture service works on its patch. On a timeout it is emptied, so a
+    /// callback that never comes back does not keep a full-screen image alive.
+    private final class PendingPatch {
+        var snapshot: Snapshot?
+        var timeout: Timer?
+        var completion: ((Snapshot?) -> Void)?
+        init(_ snapshot: Snapshot, _ completion: @escaping (Snapshot?) -> Void) {
+            self.snapshot = snapshot
+            self.completion = completion
+        }
+
+        func complete(patch: CGImage?, frame: CGRect) {
+            guard var snapshot, let completion else { return }
+            timeout?.invalidate()
+            timeout = nil
+            self.snapshot = nil
+            self.completion = nil
+            snapshot.patch = patch
+            snapshot.patchFrame = frame
+            completion(snapshot)
+        }
+    }
+
+    private func addIslandPatch(to snapshot: Snapshot, screen: NSScreen, completion: @escaping (Snapshot?) -> Void) {
+        let displayID = screen.displayID
+        guard snapshot.includesDock, let region = Self.islandRegion(on: screen), !islandWindows.isEmpty, !ownWindows.isEmpty,
               let display = displays[displayID]
         else {
             completion(snapshot)
             return
         }
-
-        let filter = SCContentFilter(display: display, excludingWindows: islandWindows + ownWindows)
-        let configuration = filteredConfiguration(for: display, scale: scale)
-        SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { filtered, _ in
-            DispatchQueue.main.async {
-                if let filtered {
-                    Self.addPatch(to: &snapshot, from: filtered, islandFrame: islandFrame, scale: scale)
-                }
-                completion(snapshot)
-            }
+        let pending = PendingPatch(snapshot, completion)
+        capturePatch(display: display, excluding: islandWindows + ownWindows, region: region) { [weak pending] image in
+            pending?.complete(patch: image, frame: region.frame)
+        }
+        // No patch is better than no image.
+        pending.timeout = Self.deadline {
+            pending.complete(patch: nil, frame: .zero)
         }
     }
 
-    private func finish(_ displayID: CGDirectDisplayID, _ snapshot: Snapshot?, _ number: Int) {
-        guard running[displayID] == number else { return }
-        running[displayID] = nil
-        let callbacks = waiters.removeValue(forKey: displayID) ?? []
-        for callback in callbacks {
+    private func finish(_ number: Int, _ snapshot: Snapshot?) {
+        guard let request = requests.removeValue(forKey: number) else { return }
+        request.timeout?.invalidate()
+        for callback in request.waiters {
             callback(snapshot)
         }
     }
 
     /// The area that can hold the island, in points from the top left of the screen. Nil when the screen has no camera housing.
-    private static func islandFrame(on screen: NSScreen) -> CGRect? {
+    private static func islandRegion(on screen: NSScreen) -> PatchRegion? {
         guard screen.safeAreaInsets.top > 0,
               let left = screen.auxiliaryTopLeftArea,
               let right = screen.auxiliaryTopRightArea
@@ -436,8 +519,22 @@ final class Snapshotter {
         let width = maxX - minX
         guard width > 0 else { return nil }
         // One housing width more on each side, in case the island is wider than the housing.
-        return CGRect(x: minX - width, y: 0, width: width * 3, height: screen.safeAreaInsets.top)
+        let frame = CGRect(x: minX - width, y: 0, width: width * 3, height: screen.safeAreaInsets.top)
             .intersection(CGRect(origin: .zero, size: screen.frame.size))
+        let scale = screen.backingScaleFactor
+        let toPixels = CGAffineTransform(scaleX: scale, y: scale)
+        let toPoints = toPixels.inverted()
+        let pixels = frame.applying(toPixels).integral
+        guard !pixels.isEmpty else { return nil }
+        // ScreenCaptureKit pads an odd-sized output with transparent pixels. Capture on even boundaries
+        // and trim the extra row or column. The crop holds only the small patch surface.
+        let half = CGAffineTransform(scaleX: 0.5, y: 0.5)
+        let display = CGRect(origin: .zero, size: screen.frame.size).applying(toPixels)
+        let aligned = pixels.applying(half).integral.applying(half.inverted()).intersection(display)
+        return PatchRegion(
+            frame: pixels.applying(toPoints), sourceRect: aligned.applying(toPoints), size: aligned.size,
+            crop: pixels.offsetBy(dx: -aligned.minX, dy: -aligned.minY)
+        )
     }
 
     /// What a desktop picture is made from. Read on the main thread, used on any thread.
@@ -447,7 +544,7 @@ final class Snapshotter {
         let height: Int
     }
 
-    private static let wallpaperQueue = DispatchQueue(label: "com.cnrad.interspace.wallpaper", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private static let wallpaperQueue = DispatchQueue(label: "com.maximusregent.hyperspace.wallpaper", qos: .userInitiated, autoreleaseFrequency: .workItem)
 
     private static func wallpaperRequest(for screen: NSScreen) -> WallpaperRequest? {
         guard let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return nil }

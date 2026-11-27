@@ -1,12 +1,11 @@
 #!/bin/bash
-# Removes Interspace and everything the install made: the app, its login item, its two permissions,
-# its settings, its signing identity, and the copy of the source.
+# Removes Hyperspace and everything the install made: the app, its login item, its two permissions,
+# its settings, its signing identity.
 set -uo pipefail
 
-APP_NAME="Interspace"
-BUNDLE_ID="com.cnrad.interspace"
-SOURCE="${INTERSPACE_SOURCE:-$HOME/.interspace}"
-KEYCHAIN="$HOME/Library/Keychains/interspace-signing.keychain-db"
+APP_NAME="Hyperspace"
+BUNDLE_ID="com.maximusregent.hyperspace"
+KEYCHAIN="$HOME/Library/Keychains/hyperspace-signing.keychain-db"
 
 for candidate in "/Applications/$APP_NAME.app" "$HOME/Applications/$APP_NAME.app"; do
     [ -d "$candidate" ] || continue
@@ -22,16 +21,20 @@ sleep 1
 tccutil reset Accessibility "$BUNDLE_ID" >/dev/null 2>&1 || true
 tccutil reset ScreenCapture "$BUNDLE_ID" >/dev/null 2>&1 || true
 
-rm -rf "/Applications/$APP_NAME.app" "$HOME/Applications/$APP_NAME.app"
+remaining=()
+for candidate in "/Applications/$APP_NAME.app" "$HOME/Applications/$APP_NAME.app"; do
+    rm -rf "$candidate" 2>/dev/null
+    [ -e "$candidate" ] && remaining+=("$candidate")
+done
 defaults delete "$BUNDLE_ID" >/dev/null 2>&1 || true
 
 if [ -f "$KEYCHAIN" ]; then
     security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true
 fi
-rm -rf "$HOME/.config/interspace"
+rm -rf "$HOME/.config/hyperspace"
 
-echo "Interspace is removed."
-# Last, because this script can be inside that folder.
-if [ -d "$SOURCE/.git" ]; then
-    rm -rf "$SOURCE"
+if [ ${#remaining[@]} -gt 0 ]; then
+    printf 'Could not remove %s. Delete it in the Finder, or run this script again with sudo.\n' "${remaining[@]}" >&2
+    exit 1
 fi
+echo "Hyperspace is removed. The source folder is left as it is."

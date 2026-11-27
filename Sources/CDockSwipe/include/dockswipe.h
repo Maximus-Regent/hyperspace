@@ -11,6 +11,12 @@ typedef enum {
 /** Installs the session event tap. Needs Accessibility permission. Safe to call again. */
 bool ds_tap_install(void);
 
+/** False when the tap was never made or the system invalidated it. Reinstall with `ds_tap_install`. */
+bool ds_tap_is_alive(void);
+
+/** Removes the tap and ends its thread. `ds_tap_install` makes a new one. */
+void ds_tap_remove(void);
+
 /** When true, real trackpad horizontal Dock swipes are swallowed so the system animation never starts. */
 void ds_tap_set_suppress(bool suppress);
 
@@ -28,6 +34,12 @@ typedef void (*DSKeyHandler)(DSDirection direction);
  * The tap does nothing until `ds_keys_configure` turns it on.
  */
 bool ds_keys_install(DSKeyHandler handler);
+
+/** False when the keyboard tap was never made or the system invalidated it. */
+bool ds_keys_is_alive(void);
+
+/** Removes the keyboard tap and ends its thread. */
+void ds_keys_remove(void);
 
 /**
  * Sets the two shortcuts: a virtual key code and the modifier flags (shift, control, option, command only).

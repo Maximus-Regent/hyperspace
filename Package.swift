@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "Interspace",
+    name: "Hyperspace",
     platforms: [.macOS(.v14)],
     targets: [
         .target(
@@ -10,9 +10,9 @@ let package = Package(
             path: "Sources/CDockSwipe"
         ),
         .executableTarget(
-            name: "Interspace",
+            name: "Hyperspace",
             dependencies: ["CDockSwipe"],
-            path: "Sources/Interspace"
+            path: "Sources/Hyperspace"
         ),
     ]
 )

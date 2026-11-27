@@ -31,17 +31,11 @@ struct TransitionPreview: View {
     static let size = CGSize(width: 188, height: 56)
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            Canvas { context, size in
-                let time = timeline.date.timeIntervalSinceReferenceDate
-                let position = reduceMotion ? 0 : position(at: time)
-                switch style {
-                case .system, .lightweight, .instant: drawSlide(in: &context, size: size, position: position)
-                case .hexagon: drawHexagon(in: &context, size: size, position: position)
-                case .stack: drawStack(in: &context, size: size, position: position)
-                case .magnetic: drawMagnetic(in: &context, size: size, position: position)
-                }
-            }
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { timeline in
+            let position = reduceMotion ? 0 : position(at: timeline.date.timeIntervalSinceReferenceDate)
+            // During the pause the clock still ticks, but the Canvas shows the same pixels.
+            PreviewDrawing(style: style, position: position, dockInSpace: style.isDrawn && dockMovesWithSpace)
+                .equatable()
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .accessibilityHidden(true)
@@ -92,8 +86,8 @@ struct TransitionPreview: View {
 
         // After the release: the same spring as the real transition, with the same start values.
         // The spring works on the distance to the resting position.
-        var distance = CGFloat(released - 1)
-        var velocity = min(CGFloat(dragVelocity), TransitionMath.maxReleaseVelocity)
+        let distance = CGFloat(released - 1)
+        let velocity = min(CGFloat(dragVelocity), TransitionMath.maxReleaseVelocity)
         let response: CGFloat
         let springSpeed: CGFloat
         switch style {
@@ -104,14 +98,65 @@ struct TransitionPreview: View {
             response = Config.springResponse
             springSpeed = CGFloat(speed)
         }
-        TransitionMath.stepSpring(
-            progress: &distance, velocity: &velocity, delta: CGFloat(elapsed - Self.dragDuration),
-            response: response, speed: springSpeed
-        )
-        if TransitionMath.isSettled(progress: distance, velocity: velocity) {
-            return 1
+        // The spring runs from the release each time. Running it from the start at every frame of six
+        // previews costs hundreds of steps a frame, so the curve is made one time and read from here.
+        let curve = Self.releaseCurve(start: distance, velocity: velocity, response: response, speed: springSpeed)
+        let position = (elapsed - Self.dragDuration) * Self.curveRate
+        let index = Int(position)
+        guard index + 1 < curve.count else { return 1 }
+        let fraction = position - Double(index)
+        return 1 + curve[index] + (curve[index + 1] - curve[index]) * fraction
+    }
+
+    /// Samples per second of a release curve.
+    private static let curveRate: Double = 240
+
+    private struct CurveKey: Hashable {
+        let start: CGFloat
+        let velocity: CGFloat
+        let response: CGFloat
+        let speed: CGFloat
+    }
+
+    /// The distance to rest after the release, sampled at `curveRate`, until the spring settles.
+    /// Drawn on the main thread only.
+    private static var curves: [CurveKey: [Double]] = [:]
+
+    private static func releaseCurve(start: CGFloat, velocity: CGFloat, response: CGFloat, speed: CGFloat) -> [Double] {
+        let key = CurveKey(start: start, velocity: velocity, response: response, speed: speed)
+        if let curve = curves[key] { return curve }
+        var distance = start
+        var velocity = velocity
+        var curve = [Double(distance)]
+        let step = CGFloat(1 / curveRate)
+        // A slot is the longest a move can take in a preview.
+        for _ in 0..<Int(slot * curveRate) {
+            TransitionMath.stepSpring(progress: &distance, velocity: &velocity, delta: step, response: response, speed: speed)
+            if TransitionMath.isSettled(progress: distance, velocity: velocity) { break }
+            curve.append(Double(distance))
         }
-        return Double(1 + distance)
+        // The speed slider makes a new curve at each step of a drag. Keep only a few.
+        if curves.count > 24 { curves.removeAll() }
+        curves[key] = curve
+        return curve
+    }
+
+}
+
+private struct PreviewDrawing: View, Equatable {
+    let style: TransitionStyle
+    let position: Double
+    let dockInSpace: Bool
+
+    var body: some View {
+        Canvas { context, size in
+            switch style {
+            case .system, .lightweight, .instant: drawSlide(in: &context, size: size, position: position)
+            case .hexagon: drawHexagon(in: &context, size: size, position: position)
+            case .stack: drawStack(in: &context, size: size, position: position)
+            case .magnetic: drawMagnetic(in: &context, size: size, position: position)
+            }
+        }
     }
 
     // MARK: - Shared drawing
@@ -126,12 +171,6 @@ struct TransitionPreview: View {
     private static let cornerRadius: CGFloat = 5
 
     private static let skeleton = Color.primary
-
-    /// True when the Dock is drawn in each space and moves with it. False when it is drawn on the display:
-    /// in the macOS transition the Dock stays there and only the desktops move below it.
-    private var dockInSpace: Bool {
-        style.isDrawn && dockMovesWithSpace
-    }
 
     /// A bar at the bottom centre of a screen. Its size follows the screen, so it grows with the display.
     private static func dock(in screen: CGRect) -> Path {
