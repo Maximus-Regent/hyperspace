@@ -41,6 +41,9 @@ enum Config {
     /// so it never shows a space that is still drawing. This is the longest it waits, in seconds.
     static let revealMaxWait: Double = 0.6
 
+    /// Older snapshots can still draw a transition. Read the live desktop twice to check those.
+    static let liveReferenceMaxAge: Double = 30
+
     // MARK: Look
 
     /// How much each screen shrinks during the transition (0.06 = 94% size).

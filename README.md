@@ -25,6 +25,16 @@ identity.
   window, and a "Needs Attention" section when something is missing.
 - **A new app icon**, drawn in code by `scripts/make-icon.swift`.
 
+**Input and speed**
+- **Palm rejection.** A resting palm, or a resting thumb during a four-finger swipe, no longer cancels the
+  swipe or drags the picture. The trackpad's own hand-part labels and the contact shape decide what is a finger.
+  See `Sources/Hyperspace/PalmRejection.swift`.
+- **Faster start and end.**
+  - The picture is ready about 12 ms after touch-down, captured without the island in a single pass.
+  - Space-list reads run off the main thread.
+  - The fade starts as soon as the live desktop is confirmed.
+- **Measurable.** Timing marks in every build, and `scripts/profile.sh` to record and report real swipes.
+
 **Trust and signing**
 - **Signed with your own identity**, `Hyperspace Local Signing`. It is kept in its own keychain
   (`~/Library/Keychains/hyperspace-signing.keychain-db`), so your login keychain is not touched.

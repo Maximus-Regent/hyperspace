@@ -16,10 +16,22 @@ struct Snapshot {
     /// When the capture began. Waiting for the island must not make an old image fresh.
     var capturedAt = CACurrentMediaTime()
 
+    /// Only images checked against the live Space ID can stand in for an earlier stability sample.
+    var verifiedSpace = false
+    let fingerprint = DesktopFingerprint()
+
     /// Bytes of pixels this keeps in memory.
     var byteCount: Int {
-        image.bytesPerRow * image.height + (patch.map { $0.bytesPerRow * $0.height } ?? 0)
+        DesktopFingerprint.capacity + image.bytesPerRow * image.height + (patch.map { $0.bytesPerRow * $0.height } ?? 0)
     }
+}
+
+/// Filled only on the sample queue. It never holds the full image.
+final class DesktopFingerprint {
+    fileprivate static let width = 96
+    fileprivate static let height = 60
+    static let capacity = width * height * 4
+    fileprivate var pixels: [UInt8]?
 }
 
 /// A snapshot that uses less memory: the same pixels, compressed with no loss. Use from any thread.
@@ -112,10 +124,8 @@ struct PackedSnapshot {
 
 /// Captures displays. Use from the main thread.
 ///
-/// Two captures run at the same time, because no single one gives the right image:
-/// - a capture of the screen (window list) has window shadows, but also the island around the camera;
-/// - a capture with a window filter can leave the island out, but has no window shadows.
-/// The first is the image. A small piece of the second covers the island.
+/// The window list preserves shadows and can leave the island out of the composite.
+/// The separate island patch is for systems where the filtered window list is unavailable.
 final class Snapshotter {
     /// The system process that draws the island, in a full-screen window above the menu bar.
     /// The island does not move with a space, so it must not be in the image of one.
@@ -223,6 +233,58 @@ final class Snapshotter {
 
     /// The full screen, as it looks.
     private func captureScreen(_ screen: NSScreen, _ number: Int) {
+        let bounds = CGDisplayBounds(screen.displayID)
+        guard let region = Self.islandRegion(on: screen), let imageFromArray = Self.imageFromArray else {
+            captureWithPatch(screen, number)
+            return
+        }
+        let strip = region.frame.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        Self.captureQueue.async { [weak self] in
+            let image = Perf.timed("windowlist.screen") { Self.screenWithoutIsland(bounds, strip: strip, using: imageFromArray) }
+            DispatchQueue.main.async {
+                guard let self, let request = self.requests[number] else { return }
+                if let image {
+                    self.finish(number, Snapshot(image: image, capturedAt: request.started))
+                } else {
+                    self.captureWithPatch(screen, number)
+                }
+            }
+        }
+    }
+
+    private typealias ImageFromArrayFn = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+    private static let imageFromArray: ImageFromArrayFn? = {
+        guard let pointer = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray") else { return nil }
+        return unsafeBitCast(pointer, to: ImageFromArrayFn.self)
+    }()
+
+    private static func screenWithoutIsland(_ bounds: CGRect, strip: CGRect, using makeImage: ImageFromArrayFn) -> CGImage? {
+        let owners = NSRunningApplication.runningApplications(withBundleIdentifier: islandOwnerBundleID)
+        guard !owners.isEmpty else { return windowListImage?(bounds, 1, 0, 0)?.takeRetainedValue() }
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary],
+              !windows.isEmpty else { return nil }
+        // The array contains window numbers as pointers, in front-to-back order. They are not CFNumbers.
+        let ids = CFArrayCreateMutable(nil, windows.count, nil)!
+        for window in windows {
+            guard let number = (window[kCGWindowNumber] as? NSNumber)?.uint32Value else { return nil }
+            if let layer = (window[kCGWindowLayer] as? NSNumber)?.intValue, layer > menuBarWindowLayer,
+               let pid = (window[kCGWindowOwnerPID] as? NSNumber)?.int32Value,
+               owners.contains(where: { $0.processIdentifier == pid }) {
+                guard let info = window[kCGWindowBounds] as? NSDictionary,
+                      let frame = CGRect(dictionaryRepresentation: info) else { return nil }
+                if frame == bounds || strip.contains(frame) { continue }
+                // A window crossing the edge of the strip might also draw elsewhere. Patch only the strip.
+                if frame.intersects(strip) { return nil }
+            }
+            CFArrayAppendValue(ids, UnsafeRawPointer(bitPattern: UInt(number)))
+        }
+        guard CFArrayGetCount(ids) > 0 else { return nil }
+        let image = makeImage(bounds, ids, 0)?.takeRetainedValue()
+        if image != nil { Perf.mark("capture.islandWindows", Double(windows.count - CFArrayGetCount(ids))) }
+        return image
+    }
+
+    private func captureWithPatch(_ screen: NSScreen, _ number: Int) {
         let displayID = screen.displayID
         let region = Self.islandRegion(on: screen)
         guard let windowListImage = Self.windowListImage else {
@@ -378,39 +440,139 @@ final class Snapshotter {
     }
 
     private static let sampleQueue = DispatchQueue(label: "com.maximusregent.hyperspace.sample", qos: .userInteractive, autoreleaseFrequency: .workItem)
-    private static let sampleWidth = 96
-    private static let sampleHeight = 60
+    /// Shrink in the source colour space. Converting a Retina desktop to grey first converts millions of
+    /// pixels that the comparison will never read.
+    private static func thumbnail(_ image: CGImage) -> CGImage? {
+        let size = CGRect(x: 0, y: 0, width: DesktopFingerprint.width, height: DesktopFingerprint.height)
+        let color = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil, width: DesktopFingerprint.width, height: DesktopFingerprint.height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: color,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: size)
+        return context.makeImage()
+    }
 
-    /// A very small grey copy of the screen below one of our windows, to tell if the screen still changes.
-    /// It runs off the main thread, so the gesture stays responsive.
-    func sampleBelow(windowNumber: Int, screen: NSScreen, completion: @escaping ([UInt8]?) -> Void) {
+    private static func pixels(of thumbnail: CGImage, grey: Bool) -> [UInt8]? {
+        let width = thumbnail.width, height = thumbnail.height
+        let stride = width * (grey ? 1 : 4)
+        var pixels = [UInt8](repeating: 0, count: stride * height)
+        let drawn = pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(
+                data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: stride,
+                space: grey ? CGColorSpaceCreateDeviceGray() : CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: grey ? CGImageAlphaInfo.none.rawValue : CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            context.draw(thumbnail, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return drawn ? pixels : nil
+    }
+
+    struct Reference {
+        // A queued sample may never run if WindowServer stops answering. The cache owns the images.
+        struct Image {
+            weak var image: CGImage?
+            weak var fingerprint: DesktopFingerprint?
+
+            init(_ snapshot: Snapshot) {
+                image = snapshot.image
+                fingerprint = snapshot.fingerprint
+            }
+
+            fileprivate func pixels() -> [UInt8]? {
+                guard let fingerprint else { return nil }
+                if let pixels = fingerprint.pixels { return pixels }
+                guard let image, let small = Snapshotter.thumbnail(image) else { return nil }
+                let result = Snapshotter.pixels(of: small, grey: false)
+                fingerprint.pixels = result
+                return result
+            }
+        }
+
+        let destination: Image
+        let departure: Image
+
+        init(destination: Snapshot, departure: Snapshot) {
+            self.destination = Image(destination)
+            self.departure = Image(departure)
+        }
+    }
+
+    enum LiveMatch {
+        case unknown, destination, waiting
+    }
+
+    /// A positive match must distinguish the destination from the desktop the Dock just left.
+    /// A missing window, a colour change, or a blank frame falls back to the temporal check.
+    private static func match(_ live: CGImage, reference: Reference, ignoring strip: CGRect) -> LiveMatch {
+        guard let actual = pixels(of: live, grey: false), let expected = reference.destination.pixels(),
+              let before = reference.departure.pixels() else { return .unknown }
+        var distinct = 0, detail = 0, expectedDetail = 0
+        var toTotal = 0, fromTotal = 0, toMax = 0, fromMax = 0
+        let count = DesktopFingerprint.width * DesktopFingerprint.height
+        let anchor = actual.count / 2
+        for pixel in 0..<count {
+            let i = pixel * 4
+            let y = pixel / DesktopFingerprint.width
+            if CGFloat(y) < strip.maxY, strip.contains(CGPoint(x: pixel % DesktopFingerprint.width, y: y)) { continue }
+            var toError = 0, fromError = 0, difference = 0
+            var contrast = 0, expectedContrast = 0
+            for channel in 0..<3 {
+                let value = Int(actual[i + channel])
+                let to = Int(expected[i + channel]), from = Int(before[i + channel])
+                toError = max(toError, abs(value - to))
+                fromError = max(fromError, abs(value - from))
+                difference = max(difference, abs(to - from))
+                contrast = max(contrast, abs(value - Int(actual[anchor + channel])))
+                expectedContrast = max(expectedContrast, abs(to - Int(expected[anchor + channel])))
+            }
+            toMax = max(toMax, toError)
+            fromMax = max(fromMax, fromError)
+            toTotal += toError
+            fromTotal += fromError
+            if difference > 20 { distinct += 1 }
+            if contrast > 20 { detail += 1 }
+            if expectedContrast > 20 { expectedDetail += 1 }
+        }
+        // A blank compositor frame can repeat while windows are drawing.
+        if detail == 0 && expectedDetail * 50 > count { return .waiting }
+        guard distinct * 50 > count else { return .unknown }
+        if detail * 50 > count, toMax <= 12 && toTotal < count { return .destination }
+        if fromMax <= 12 && fromTotal < count { return .waiting }
+        return .unknown
+    }
+
+    /// A small copy of the whole screen below our window, and which cached desktop it shows, if either.
+    func sampleBelow(
+        windowNumber: Int, screen: NSScreen, reference: Reference? = nil, completion: @escaping ([UInt8]?, LiveMatch) -> Void
+    ) {
         let bounds = CGDisplayBounds(screen.displayID)
+        var strip = CGRect.null
+        if reference != nil, let region = Self.islandRegion(on: screen) {
+            // The live menu bar contains the island. Both transition images have it removed.
+            strip = region.frame.applying(CGAffineTransform(
+                scaleX: CGFloat(DesktopFingerprint.width) / bounds.width,
+                y: CGFloat(DesktopFingerprint.height) / bounds.height
+            )).integral.insetBy(dx: -1, dy: -1)
+        }
+        let ignored = strip
         Self.sampleQueue.async {
             let onScreenBelowWindow: UInt32 = 1 << 2
             let nominalResolution: UInt32 = 1 << 4
             var sample: [UInt8]?
+            var match = LiveMatch.unknown
             if windowNumber > 0,
                let image = Perf.timed("windowlist.sample", {
                    Self.windowListImage?(bounds, onScreenBelowWindow, UInt32(windowNumber), nominalResolution)?.takeRetainedValue()
-               }) {
-                var pixels = [UInt8](repeating: 0, count: Self.sampleWidth * Self.sampleHeight)
-                let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
-                    guard let context = CGContext(
-                        data: buffer.baseAddress, width: Self.sampleWidth, height: Self.sampleHeight,
-                        bitsPerComponent: 8, bytesPerRow: Self.sampleWidth, space: CGColorSpaceCreateDeviceGray(),
-                        bitmapInfo: CGImageAlphaInfo.none.rawValue
-                    ) else { return false }
-                    context.interpolationQuality = .medium
-                    context.draw(image, in: CGRect(x: 0, y: 0, width: Self.sampleWidth, height: Self.sampleHeight))
-                    return true
-                }
-                if drawn {
-                    sample = pixels
-                }
+               }), let small = Self.thumbnail(image) {
+                sample = Self.pixels(of: small, grey: true)
+                if let reference { match = Self.match(small, reference: reference, ignoring: ignored) }
             }
-            DispatchQueue.main.async {
-                completion(sample)
-            }
+            let result = (sample, match)
+            DispatchQueue.main.async { completion(result.0, result.1) }
         }
     }
 

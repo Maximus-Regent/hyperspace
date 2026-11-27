@@ -45,7 +45,13 @@ enum Spaces {
 
     /// The spaces a window is on. Empty when unknown, or when the window was never on screen.
     static func spaces(ofWindow windowNumber: Int) -> [UInt64] {
+        readQueue.sync { readMembership(of: windowNumber) }
+    }
+
+    private static func readMembership(of windowNumber: Int) -> [UInt64] {
         guard windowNumber > 0, let mainConnection, let copySpacesForWindows else { return [] }
+        let start = Perf.now
+        defer { Perf.us("spaces.membership", since: start) }
         let allSpaces: Int32 = 7
         let windows = [NSNumber(value: windowNumber)] as CFArray
         let spaces = copySpacesForWindows(mainConnection(), allSpaces, windows)?.takeRetainedValue() as? [NSNumber]
@@ -81,14 +87,56 @@ enum Spaces {
         return main
     }
 
+    // Only values from the WindowServer reply are read on this queue. Screen and window properties
+    // are taken on the main thread before the work is submitted.
+    private static let readQueue = DispatchQueue(label: "com.maximusregent.hyperspace.spaces", qos: .userInteractive)
+
+    static func readLayout(
+        for screen: NSScreen, previous: SpaceLayout? = nil, checkingWindow: Int? = nil,
+        completion: @escaping (SpaceLayout?, [UInt64]) -> Void
+    ) {
+        let id = previous?.displayID ?? screen.displayID
+        readQueue.async {
+            let uuid = previous?.screenUUID ?? displayUUID(for: id)
+            let live = layout(for: screen, id: id, uuid: uuid)
+            let memberships = checkingWindow.map(readMembership(of:)) ?? []
+            DispatchQueue.main.async { completion(live, memberships) }
+        }
+    }
+
+    private typealias CurrentSpaceFn = @convention(c) (Int32, CFString) -> UInt64
+    private static let currentSpace: CurrentSpaceFn? = {
+        guard let pointer = dlsym(rtldDefault, "CGSManagedDisplayGetCurrentSpace") else { return nil }
+        return unsafeBitCast(pointer, to: CurrentSpaceFn.self)
+    }()
+
+    /// Arrival needs one ID. A switch still checks the entire ordered list before it posts.
+    static func readCurrentSpace(in previous: SpaceLayout, completion: @escaping (UInt64?) -> Void) {
+        readQueue.async {
+            var id: UInt64?
+            if let currentSpace, let connection = mainConnection?(), connection != 0 {
+                let start = Perf.now
+                let current = currentSpace(connection, previous.displayUUID as CFString)
+                Perf.us("spaces.current", since: start)
+                if current != 0 { id = current }
+            }
+            if id == nil, let live = layout(for: previous.screen, id: previous.displayID, uuid: previous.screenUUID) {
+                id = live.spaceIDs[live.currentIndex]
+            }
+            let result = id
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     static func layout(for screen: NSScreen) -> SpaceLayout? {
         let id = screen.displayID
-        return layout(for: screen, id: id, uuid: displayUUID(for: id))
+        let uuid = displayUUID(for: id)
+        return readQueue.sync { layout(for: screen, id: id, uuid: uuid) }
     }
 
     /// The display is the same during a switch. Only its spaces need to be read again.
     static func layout(for previous: SpaceLayout) -> SpaceLayout? {
-        layout(for: previous.screen, id: previous.displayID, uuid: previous.screenUUID)
+        readQueue.sync { layout(for: previous.screen, id: previous.displayID, uuid: previous.screenUUID) }
     }
 
     private static func layout(for screen: NSScreen, id: CGDirectDisplayID, uuid: String?) -> SpaceLayout? {

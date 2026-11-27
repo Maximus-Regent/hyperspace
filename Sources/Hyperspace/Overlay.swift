@@ -199,8 +199,8 @@ final class Overlay {
     /// is removed. A new window is on all of them again, so this replaces the window when one is missing.
     /// Returns true when it replaced the window.
     @discardableResult
-    func ensureOnAllDesktops(_ desktopIDs: [UInt64]) -> Bool {
-        let current = Spaces.spaces(ofWindow: panel.windowNumber)
+    func ensureOnAllDesktops(_ desktopIDs: [UInt64], memberships: [UInt64]? = nil) -> Bool {
+        let current = memberships ?? Spaces.spaces(ofWindow: panel.windowNumber)
         // Empty means the window was never on screen, and then there is nothing to repair.
         guard !current.isEmpty, !Set(current).isSuperset(of: desktopIDs) else { return false }
 
