@@ -13,6 +13,8 @@ struct TouchFrame {
     let generation: Int
     /// When the multitouch thread had it, for the delivery time in `Perf`.
     let received: CFTimeInterval
+    /// Contacts left out of `count` and `centroid`: palms, and a resting thumb. See `PalmRejection`.
+    let rejected: Int
 }
 
 /// Raw trackpad contacts through the private MultitouchSupport framework.
@@ -220,11 +222,16 @@ final class MultitouchMonitor {
 
 // Layout of one contact in the frame callback (MTTouch, 96 bytes):
 //   20: int32 state (3 = making contact, 4 = touching)
+//   24: int32 part of the hand (1 thumb, 2 to 5 fingers, higher: palm or other, 0: not known yet)
 //   32: float normalized x, 36: float normalized y
+//   60: float major axis, 64: float minor axis of the contact ellipse, in millimetres
 private let touchStride = 96
 private let stateOffset = 20
+private let handPartOffset = 24
 private let xOffset = 32
 private let yOffset = 36
+private let majorAxisOffset = 60
+private let minorAxisOffset = 64
 
 private let contactCallback: MultitouchMonitor.ContactCallback = { device, touches, count, timestamp, _ in
     let monitor = MultitouchMonitor.shared
@@ -233,15 +240,43 @@ private let contactCallback: MultitouchMonitor.ContactCallback = { device, touch
     var contacts = 0
     var x: CGFloat = 0
     var y: CGFloat = 0
+    var palms = 0
+    var thumbs = 0
+    var thumbX: CGFloat = 0
+    var thumbY: CGFloat = 0
     if let touches, count > 0 {
         for index in 0..<Int(count) {
             let touch = touches + index * touchStride
             let state = touch.load(fromByteOffset: stateOffset, as: Int32.self)
             guard state == 3 || state == 4 else { continue }
+            let kind = PalmRejection.classify(
+                code: touch.load(fromByteOffset: handPartOffset, as: Int32.self),
+                majorAxis: touch.load(fromByteOffset: majorAxisOffset, as: Float.self),
+                minorAxis: touch.load(fromByteOffset: minorAxisOffset, as: Float.self)
+            )
+            if kind == .palm {
+                palms += 1
+                continue
+            }
+            let px = CGFloat(touch.load(fromByteOffset: xOffset, as: Float.self))
+            let py = CGFloat(touch.load(fromByteOffset: yOffset, as: Float.self))
             contacts += 1
-            x += CGFloat(touch.load(fromByteOffset: xOffset, as: Float.self))
-            y += CGFloat(touch.load(fromByteOffset: yOffset, as: Float.self))
+            x += px
+            y += py
+            if kind == .thumb {
+                thumbs += 1
+                thumbX += px
+                thumbY += py
+            }
         }
+    }
+    // A thumb can be part of a swipe. Only when it makes more fingers than a swipe has is it a thumb at rest.
+    var rejected = palms
+    if contacts > 4, thumbs > 0, contacts - thumbs >= 3 {
+        contacts -= thumbs
+        x -= thumbX
+        y -= thumbY
+        rejected += thumbs
     }
 
     // Only the first frame below three fingers is needed to end a gesture.
@@ -260,13 +295,14 @@ private let contactCallback: MultitouchMonitor.ContactCallback = { device, touch
     let centroid = contacts == 0 ? CGPoint.zero : CGPoint(x: x / CGFloat(contacts), y: y / CGFloat(contacts))
     let frame = TouchFrame(
         device: deviceID, timestamp: timestamp, count: contacts, centroid: centroid, generation: generation,
-        received: Perf.now
+        received: Perf.now, rejected: rejected
     )
     DispatchQueue.main.async {
         // A frame that waited in the queue while the devices were registered again belongs to no gesture now.
         guard frame.generation == monitor.generation else { return }
         let start = Perf.now
         Perf.us("touch.delivery", since: frame.received)
+        if frame.rejected > 0 { Perf.mark("touch.rejected", Double(frame.rejected)) }
         monitor.onFrame?(frame)
         Perf.us("touch.handle", since: start)
     }

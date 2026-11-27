@@ -11,18 +11,22 @@ from collections import defaultdict
 
 # The unit of each mark, for the report. Marks that are not listed are plain values.
 UNITS = {
+    "touch.rejected": "contacts",
     "touch.delivery": "µs", "touch.handle": "µs", "spaces.read": "µs", "render": "µs", "tick.work": "µs",
     "tick.gap": "ms", "tick.frameTime": "ms", "capture": "ms", "capture.failed": "ms", "capture.reused": "ms",
     "present": "ms", "latency.touchToFrame": "ms", "latency.directionToFrame": "ms",
     "phase.releaseToReveal": "ms", "phase.liveCheck": "ms", "phase.reveal": "ms", "gesture.total": "ms",
+    "capture.islandWindows": "windows", "spaces.current": "µs", "spaces.membership": "µs",
+    "dock.postToConfirmed": "ms", "phase.sampleToReady": "ms", "phase.readyToReveal": "ms", "live.samples": "samples", "live.cacheMatch": "0/1",
     "windowlist.screen": "ms", "windowlist.belowDock": "ms", "windowlist.below": "ms", "windowlist.sample": "ms",
 }
 
 ORDER = [
     "touch.delivery", "touch.handle",
     "latency.touchToFrame", "latency.directionToFrame", "capture", "capture.reused", "capture.failed", "present",
-    "render", "tick.work", "tick.gap", "spaces.read",
+    "capture.islandWindows", "render", "tick.work", "tick.gap", "spaces.read", "spaces.current", "spaces.membership",
     "phase.releaseToReveal", "phase.liveCheck", "phase.reveal", "gesture.total",
+    "dock.postToConfirmed", "phase.sampleToReady", "phase.readyToReveal", "live.samples", "live.cacheMatch",
     "windowlist.screen", "windowlist.sample", "windowlist.belowDock", "windowlist.below",
 ]
 
@@ -107,6 +111,13 @@ def main(folder):
     reads = len(marks.get("spaces.read", []))
     if gestures + keys:
         print(f"WindowServer Space-list reads: {reads} ({reads / (gestures + keys):.1f} per swipe or press)")
+
+    if gestures + keys and "spaces.current" in marks:
+        current = len(marks["spaces.current"])
+        print(f"Current-Space reads: {current} ({current / (gestures + keys):.1f} per swipe or press)")
+    if "live.cacheMatch" in marks:
+        matches = marks["live.cacheMatch"]
+        print(f"Destination matched on the first sample: {sum(v == 1 for v in matches)}/{len(matches)} eligible checks")
 
     cpu = load_top(os.path.join(folder, "top.txt"))
     if cpu:

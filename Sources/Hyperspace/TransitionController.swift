@@ -58,7 +58,7 @@ final class TransitionController {
         get { recognizer.fingerRange }
         set {
             guard newValue != recognizer.fingerRange else { return }
-            if phase == .dragging || instantSwipeActive { abort() }
+            if waitingForLayout || phase == .dragging || instantSwipeActive { abort() }
             recognizer.fingerRange = newValue
         }
     }
@@ -73,6 +73,20 @@ final class TransitionController {
     }
     private let snapshotter = Snapshotter()
     private let recognizer = SwipeRecognizer()
+
+    private enum Input {
+        case touch(TouchFrame)
+        case key(Int, CFTimeInterval)
+    }
+    private var bufferedFrameTime: CFTimeInterval?
+    private var inputDeadline: Timer?
+    private var waitingForLayout: Bool { inputDeadline != nil }
+    private var inputToken = 0
+    private var pendingInputs: [Input] = []
+    private var dockReadToken = 0
+    private var readingDock = false
+    private var nextDockRead: CFTimeInterval = 0
+    private var pumpWaitStart: CFTimeInterval = 0
 
     private var phase = Phase.idle
     private var layout: SpaceLayout?
@@ -94,6 +108,9 @@ final class TransitionController {
     private var beginTime: CFTimeInterval = 0
     private var releaseTime: CFTimeInterval = 0
     private var liveCheckTime: CFTimeInterval = 0
+    private var liveReadyTime: CFTimeInterval = 0
+    private var sampleCount = 0
+    private var departureID: UInt64?
 
     // Snapshot of the current space for the gesture in progress.
     private var captureToken = 0
@@ -201,7 +218,52 @@ final class TransitionController {
 
     func handle(_ frame: TouchFrame) {
         guard isEnabled, phase != .touring else { return }
+        if waitingForLayout { buffer(.touch(frame)); return }
         recognizer.handle(frame)
+    }
+
+    /// A release or a second key can arrive during the first layout read. Keep their order.
+    private func buffer(_ input: Input) {
+        guard pendingInputs.count < 128 else { abort(); return }
+        pendingInputs.append(input)
+    }
+
+    private func cancelInputRead() {
+        inputToken += 1
+        inputDeadline?.invalidate()
+        inputDeadline = nil
+        pendingInputs.removeAll()
+    }
+
+    private func readInputLayout(_ use: @escaping (SpaceLayout?, Bool) -> Void) {
+        guard let screen = NSScreen.underCursor else { use(nil, false); return }
+        let timer = Timer(timeInterval: 0.35, repeats: false) { [weak self] _ in self?.abort() }
+        inputDeadline = timer
+        RunLoop.main.add(timer, forMode: .common)
+        inputToken += 1
+        let token = inputToken
+        let number = preparedOverlay?.windowNumber
+        Spaces.readLayout(for: screen, checkingWindow: number) { [weak self] live, memberships in
+            guard let self, self.waitingForLayout, token == self.inputToken else { return }
+            let inputs = self.pendingInputs
+            self.pendingInputs.removeAll()
+            self.inputDeadline?.invalidate()
+            self.inputDeadline = nil
+            if let live, let panel = self.preparedOverlay, number == panel.windowNumber {
+                panel.ensureOnAllDesktops(live.desktopIDs, memberships: memberships)
+            }
+            let adjusted = self.adjustedLayout(live)
+            use(adjusted, live != nil && adjusted?.currentIndex == live?.currentIndex)
+            for input in inputs {
+                switch input {
+                case .touch(let frame):
+                    self.bufferedFrameTime = frame.received
+                    self.handle(frame)
+                    self.bufferedFrameTime = nil
+                case .key(let direction, let time): self.keyboardStep(direction, received: time)
+                }
+            }
+        }
     }
 
     func prewarm() {
@@ -209,18 +271,23 @@ final class TransitionController {
         snapshotter.refreshDisplays { [weak self] in
             // The first capture after launch is slower than the ones after it. Take it now and throw it
             // away, so the first swipe does not pay for it. A swipe that starts during it shares its result.
-            guard let self, self.drawsTransitions, self.phase == .idle, let screen = NSScreen.main,
-                  let layout = Spaces.layout(for: screen)
-            else { return }
-            self.snapshotter.capture(
-                screen: screen, includeDock: AppSettings.shared.dockMovesWithSpace,
-                spaceID: layout.spaceIDs[layout.currentIndex]
-            ) { _ in }
+            guard let self, self.drawsTransitions, self.phase == .idle, !self.waitingForLayout,
+                  let screen = NSScreen.main else { return }
+            let token = self.captureToken
+            Spaces.readLayout(for: screen) { [weak self] layout, _ in
+                guard let self, let layout, self.drawsTransitions, token == self.captureToken,
+                      self.phase == .idle, !self.overlayIsVisible else { return }
+                self.snapshotter.capture(
+                    screen: screen, includeDock: AppSettings.shared.dockMovesWithSpace,
+                    spaceID: layout.spaceIDs[layout.currentIndex]
+                ) { _ in }
+            }
         }
         prepareWallpapers()
     }
 
     func displaysChanged() {
+        if waitingForLayout { abort() }
         // A transition on a display that is gone, or that changed size, has a display link that no longer
         // ticks and a picture of the wrong size. It cannot finish, so end it now.
         if phase != .idle || overlayIsVisible || instantSwipeActive {
@@ -237,6 +304,9 @@ final class TransitionController {
         wallpapersFailed.removeAll()
         wallpaperGeneration += 1
         if phase == .idle {
+            captureToken += 1
+            refreshToken += 1
+            if !instantSwipeActive, instantPump == nil { layout = nil }
             forgetAllImages()
         }
         guard drawsTransitions else { return }
@@ -246,7 +316,7 @@ final class TransitionController {
 
     /// Drops every image and every picture, and makes any work in flight throw its result away.
     private func releaseImages() {
-        if phase != .idle || overlayIsVisible { abort() }
+        if waitingForLayout || phase != .idle || overlayIsVisible { abort() }
         preparedOverlay = nil
         forgetAllImages()
         wallpapers.removeAll()
@@ -291,13 +361,13 @@ final class TransitionController {
     private func arm() {
         // Instant draws nothing, so it needs no image.
         guard Config.captureOnTouchDown, !isInstant, phase == .idle, !overlayIsVisible else { return }
-        armTime = Perf.now
+        armTime = bufferedFrameTime ?? Perf.now
         Perf.mark("gesture.arm")
         prepare()
     }
 
     private func begin() {
-        beginTime = Perf.now
+        beginTime = bufferedFrameTime ?? Perf.now
         Perf.mark("gesture.begin", overlayIsVisible ? 2 : (isInstant ? 1 : 0))
         // One gesture uses one scrolling direction. Read the system preference again for the next gesture.
         let natural = (UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool) ?? true
@@ -305,20 +375,14 @@ final class TransitionController {
         if isInstant, phase == .idle, !overlayIsVisible {
             if instantPump == nil {
                 // Only the list of spaces is needed, to know if there is a space in that direction.
-                layout = currentLayout()
-                setBase(layout?.currentIndex ?? 0)
-            }
-            // If the Dock is still on its way from the swipe before, this one goes on from where that one ends.
-            instantOrigin = baseIndex
-            instantDirection = 0
-            instantSteps = 0
-            instantSwipeActive = layout != nil
-            instantSwipeFired = false
-            if instantSwipeActive {
-                // The fingers can be lost with no lift frame. Without this, the swipe would stay open and
-                // every keyboard shortcut after it would be refused.
-                lastFrameTime = CACurrentMediaTime()
-                startWatchdog()
+                readInputLayout { [weak self] live, _ in
+                    guard let self else { return }
+                    self.layout = live
+                    self.setBase(live?.currentIndex ?? 0)
+                    self.beginInstant()
+                }
+            } else {
+                beginInstant()
             }
             return
         }
@@ -344,8 +408,25 @@ final class TransitionController {
         }
 
         if layout == nil || now - captureStarted > Config.snapshotMaxAge {
-            prepare()
+            prepare { [weak self] in self?.beginDrag() }
+        } else {
+            beginDrag()
         }
+    }
+
+    private func beginInstant() {
+        instantOrigin = baseIndex
+        instantDirection = 0
+        instantSteps = 0
+        instantSwipeActive = layout != nil
+        instantSwipeFired = false
+        if instantSwipeActive {
+            lastFrameTime = CACurrentMediaTime()
+            startWatchdog()
+        }
+    }
+
+    private func beginDrag() {
         guard layout != nil else {
             // No space information: leave the gesture alone.
             stopWatchdog()
@@ -368,11 +449,12 @@ final class TransitionController {
     // MARK: - Keyboard
 
     /// A press of the shortcut for the space to the left (-1) or to the right (+1).
-    func keyboardStep(_ direction: Int) {
+    func keyboardStep(_ direction: Int, received: CFTimeInterval = Perf.now) {
         guard isEnabled, direction != 0 else { return }
+        if waitingForLayout { buffer(.key(direction, received)); return }
         Perf.mark("key", Double(direction))
         if phase == .idle, !overlayIsVisible {
-            armTime = Perf.now
+            armTime = received
             beginTime = armTime
             releaseTime = armTime
         }
@@ -380,14 +462,15 @@ final class TransitionController {
         if isInstant {
             guard phase == .idle, !overlayIsVisible, !instantSwipeActive else { return }
             if instantPump == nil {
-                guard let layout = currentLayout() else { return }
-                self.layout = layout
-                setBase(layout.currentIndex)
+                readInputLayout { [weak self] live, _ in
+                    guard let self, let live else { return }
+                    self.layout = live
+                    self.setBase(live.currentIndex)
+                    self.stepInstant(direction)
+                }
+            } else {
+                stepInstant(direction)
             }
-            // A press while the Dock is still on its way adds one more step, as in the drawn transitions.
-            guard let layout else { return }
-            baseIndex = min(max(baseIndex + direction, 0), layout.spaceIDs.count - 1)
-            startDockPump()
             return
         }
 
@@ -405,26 +488,9 @@ final class TransitionController {
         case .idle:
             guard !overlayIsVisible else { return }
             if layout == nil || CACurrentMediaTime() - captureStarted > Config.snapshotMaxAge {
-                prepare()
-            }
-            guard let layout, layout.spaceIDs.indices.contains(baseIndex + direction) else {
-                // No space in that direction, or no space information.
-                captureToken += 1
-                reset()
-                return
-            }
-            log.notice("key: start, direction \(direction)")
-            progress = 0
-            velocity = 0
-            dragOrigin = 0
-            didSwitch = false
-            phase = .dragging
-            keyPending = true
-            pendingRelease = (direction, 0)
-            if captureFinished {
-                captureDidFinish()
+                prepare { [weak self] in self?.startKey(direction) }
             } else {
-                switchWithoutOverlayIfLate()
+                startKey(direction)
             }
 
         case .settling, .holding, .revealing:
@@ -434,6 +500,34 @@ final class TransitionController {
             log.notice("key: direction \(direction) in phase \(String(describing: self.phase), privacy: .public) at progress \(self.progress) velocity \(self.velocity)")
             overlay.alpha = 1
             commit(target: direction, velocity: velocity)
+        }
+    }
+
+    private func stepInstant(_ direction: Int) {
+        guard let layout else { return }
+        baseIndex = min(max(baseIndex + direction, 0), layout.spaceIDs.count - 1)
+        startDockPump()
+    }
+
+    private func startKey(_ direction: Int) {
+        guard let layout, layout.spaceIDs.indices.contains(baseIndex + direction) else {
+            // No space in that direction, or no space information.
+            captureToken += 1
+            reset()
+            return
+        }
+        log.notice("key: start, direction \(direction)")
+        progress = 0
+        velocity = 0
+        dragOrigin = 0
+        didSwitch = false
+        phase = .dragging
+        keyPending = true
+        pendingRelease = (direction, 0)
+        if captureFinished {
+            captureDidFinish()
+        } else {
+            switchWithoutOverlayIfLate()
         }
     }
 
@@ -492,9 +586,9 @@ final class TransitionController {
 
         let releaseVelocity = progress(forFingerTravel: fingerVelocity)
         let target = cancelled ? 0 : self.target(for: progress, velocity: releaseVelocity)
-        releaseTime = Perf.now
+        releaseTime = bufferedFrameTime ?? Perf.now
         Perf.mark("gesture.release", Double(target))
-        log.notice("end: progress \(self.progress) velocity \(releaseVelocity) target \(target) overlay \(self.overlayIsVisible) captureFinished \(self.captureFinished) captureFailed \(self.captureFailed)")
+        log.notice("end: progress \(self.progress) velocity \(releaseVelocity) target \(target) cancelled \(cancelled) fingers \(self.recognizer.lastFingerCount) rejected \(self.recognizer.rejectedInGesture) overlay \(self.overlayIsVisible) captureFinished \(self.captureFinished) captureFailed \(self.captureFailed)")
 
         if overlayIsVisible {
             commit(target: target, velocity: releaseVelocity)
@@ -613,7 +707,7 @@ final class TransitionController {
         pumpDock()
         if instantPump == nil, dockIndex != baseIndex {
             // The Dock takes one step at a time. This sends the next one when the step before is done.
-            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 self.pumpDock()
                 self.finishInstantIfDone()
@@ -626,6 +720,8 @@ final class TransitionController {
 
     /// Sets the space the transition is measured from, when the Dock is at rest on that space.
     private func setBase(_ index: Int) {
+        invalidateDockRead()
+        departureID = nil
         baseIndex = index
         dockIndex = index
         dockPostTime = 0
@@ -661,18 +757,63 @@ final class TransitionController {
     /// The picture is free of the Dock: it turns around at once. The Dock is not: a swipe that is posted
     /// while the Dock is busy with another one can be lost. So the Dock gets one at a time, below the overlay.
     private func pumpDock() {
-        guard let layout, dockIndex != baseIndex else { return }
-        let now = CACurrentMediaTime()
-        let live = Spaces.layout(for: layout)
-        if dockPostTime > 0, let live, live.spaceIDs[live.currentIndex] != layout.spaceIDs[dockIndex] {
-            guard now - dockPostTime > 1.0 else { return }
-            log.error("the Dock did not reach index \(self.dockIndex)")
-            followDock(at: live.spaceIDs == layout.spaceIDs ? live.currentIndex : dockIndex)
+        guard let layout, dockIndex != baseIndex else { pumpWaitStart = 0; return }
+        let requested = Perf.now
+        if pumpWaitStart == 0 { pumpWaitStart = requested }
+        if requested - pumpWaitStart > 1.2 {
+            // A lost reply must also stop an Instant pump, which has no overlay watchdog.
+            followDock(at: dockIndex)
             return
         }
-        if !postSwitch(baseIndex > dockIndex ? 1 : -1, live: live) {
-            followDock(at: dockIndex)
+        guard let token = startDockRead() else { return }
+        let window = overlayIsVisible ? preparedOverlay?.windowNumber : nil
+        Spaces.readLayout(for: layout.screen, previous: layout, checkingWindow: window) { [weak self] live, memberships in
+            guard let self, self.finishDockRead(token), self.dockIndex != self.baseIndex else { return }
+            // The main queue may have been blocked since the reply. Read again before posting.
+            guard Perf.now - requested < 0.05 else { return }
+            guard let live, live.spaceIDs == layout.spaceIDs else {
+                self.followDock(at: self.dockIndex)
+                return
+            }
+            if live.currentIndex != self.dockIndex {
+                // A quick second gesture can start while the Dock still reports the space before it.
+                var posted = self.dockPostTime
+                if let last = self.lastSwitch, last.displayUUID == layout.displayUUID,
+                   last.spaceIDs == layout.spaceIDs, last.index == self.dockIndex {
+                    posted = last.time
+                }
+                guard CACurrentMediaTime() - posted > 1 else { return }
+                self.followDock(at: live.currentIndex)
+                return
+            }
+            if let window, let panel = self.preparedOverlay, panel.windowNumber == window {
+                panel.ensureOnAllDesktops(live.desktopIDs, memberships: memberships)
+            }
+            let direction = self.baseIndex > self.dockIndex ? 1 : -1
+            if !self.postSwitch(direction, live: live) { self.followDock(at: self.dockIndex) }
+            if self.instantPump != nil { self.finishInstantIfDone() }
         }
+    }
+
+    private func startDockRead() -> Int? {
+        let now = CACurrentMediaTime()
+        guard !readingDock, now >= nextDockRead else { return nil }
+        readingDock = true
+        nextDockRead = now + 1.0 / 30
+        return dockReadToken
+    }
+
+    private func finishDockRead(_ token: Int) -> Bool {
+        guard token == dockReadToken else { return false }
+        readingDock = false
+        return true
+    }
+
+    private func invalidateDockRead() {
+        dockReadToken += 1
+        readingDock = false
+        nextDockRead = 0
+        pumpWaitStart = 0
     }
 
     /// The Dock cannot go where the picture goes. Makes the picture go where the Dock is.
@@ -708,13 +849,15 @@ final class TransitionController {
             log.notice("the list of spaces changed during a gesture, no switch")
             return false
         }
-        if overlayIsVisible, overlay.ensureOnAllDesktops(layout.desktopIDs) {
+        if phase == .touring, overlayIsVisible, overlay.ensureOnAllDesktops(layout.desktopIDs) {
             log.notice("replaced the overlay window at the switch: it was not on every desktop")
         }
         guard ds_post_switch(target > 0 ? DSDirectionRight : DSDirectionLeft) else { return false }
+        departureID = layout.spaceIDs[dockIndex]
         dockIndex += target
         Perf.mark("dock.post", Double(target))
         dockPostTime = CACurrentMediaTime()
+        invalidateDockRead()
         lastSwitch = (layout.displayUUID, layout.spaceIDs, dockIndex, dockPostTime)
         return true
     }
@@ -722,7 +865,7 @@ final class TransitionController {
     // MARK: - Snapshot
 
     /// Reads the space list and starts the snapshot of the current space.
-    private func prepare() {
+    private func prepare(then ready: (() -> Void)? = nil) {
         // A switch with no picture can still be sending the Dock its steps. This gesture starts from where
         // the Dock was last sent, and the pump must not forget the space list in the middle of it.
         instantPump?.invalidate()
@@ -731,8 +874,17 @@ final class TransitionController {
         captureToken += 1
         captureFinished = false
         captureFailed = false
-        layout = currentLayout()
-        guard let layout else { return }
+        invalidateDockRead()
+        layout = nil
+        readInputLayout { [weak self] live, confirmed in
+            guard let self else { return }
+            self.layout = live
+            if let live { self.prepareCapture(live, confirmed: confirmed) }
+            ready?()
+        }
+    }
+
+    private func prepareCapture(_ layout: SpaceLayout, confirmed: Bool) {
         setBase(layout.currentIndex)
         unpackNearImages()
         captureStarted = CACurrentMediaTime()
@@ -758,20 +910,24 @@ final class TransitionController {
             guard let self, token == self.captureToken else { return }
             // The image is of this space only if the space is still on screen. If it is not, the picture
             // would show one desktop and land on another: switch with no picture instead.
-            // Not for a second after our own switch: the Dock then still reports the space before it.
-            var snapshot = snapshot
-            let recentSwitch = self.lastSwitch.map { CACurrentMediaTime() - $0.time < 1.0 } ?? false
-            if snapshot != nil, !recentSwitch, !Self.isShowing(spaceID, in: layout) {
-                log.notice("the space changed during its capture, not using the image")
-                snapshot = nil
+            // The Dock can still report the previous space after our own switch. Such an image can
+            // draw the transition but cannot confirm that a later switch has landed.
+            func finish(_ accepted: Snapshot?, verified: Bool = false) {
+                guard token == self.captureToken else { return }
+                if var accepted {
+                    accepted.verifiedSpace = verified
+                    self.overlayIsBelowDock = !accepted.includesDock
+                    self.store(accepted, for: key, in: layout)
+                }
+                self.captureFinished = true
+                self.captureFailed = accepted == nil
+                self.captureDidFinish()
             }
-            if let snapshot {
-                self.overlayIsBelowDock = !snapshot.includesDock
-                self.store(snapshot, for: key, in: layout)
+            if snapshot != nil, confirmed {
+                Spaces.readCurrentSpace(in: layout) { id in finish(id == spaceID ? snapshot : nil, verified: id == spaceID) }
+            } else {
+                finish(snapshot)
             }
-            self.captureFinished = true
-            self.captureFailed = snapshot == nil
-            self.captureDidFinish()
         }
     }
 
@@ -789,13 +945,12 @@ final class TransitionController {
         }
     }
 
-    private static func isShowing(_ spaceID: UInt64, in layout: SpaceLayout) -> Bool {
-        guard let live = Spaces.layout(for: layout) else { return true }
-        return live.spaceIDs[live.currentIndex] == spaceID
+    private func currentLayout() -> SpaceLayout? {
+        NSScreen.underCursor.flatMap { adjustedLayout(Spaces.layout(for: $0)) }
     }
 
-    private func currentLayout() -> SpaceLayout? {
-        guard let screen = NSScreen.underCursor, var layout = Spaces.layout(for: screen) else { return nil }
+    private func adjustedLayout(_ live: SpaceLayout?) -> SpaceLayout? {
+        guard var layout = live else { return nil }
         if let lastSwitch,
            lastSwitch.displayUUID == layout.displayUUID,
            lastSwitch.spaceIDs == layout.spaceIDs,
@@ -1004,9 +1159,6 @@ final class TransitionController {
             if armTime > 0 { Perf.ms("latency.touchToFrame", since: armTime) }
             if beginTime > 0 { Perf.ms("latency.directionToFrame", since: beginTime) }
         }
-        if overlay.ensureOnAllDesktops(layout.desktopIDs) {
-            log.notice("replaced the overlay window before it was shown: it was not on every desktop")
-        }
         overlay.isBelowDock = overlayIsBelowDock
         overlay.style = AppSettings.shared.transition
         overlay.roundsCorners = AppSettings.shared.roundedCorners
@@ -1117,7 +1269,7 @@ final class TransitionController {
                     reset()
                 }
             } else {
-                let alpha = 1 - CGFloat(now - phaseStart) / Config.revealDuration
+                let alpha = 1 - CGFloat(max(0, now - phaseStart)) / Config.revealDuration
                 if alpha <= 0 {
                     reset()
                 } else {
@@ -1145,11 +1297,34 @@ final class TransitionController {
         }
         // The Dock still has a switch to do.
         guard dockIndex == baseIndex else { return }
-        guard force || (abs(progress) < Config.liveCheckStartDistance && dockHasLanded) else { return }
+        guard force || abs(progress) < Config.liveCheckStartDistance, let layout,
+              let read = startDockRead() else { return }
+        let check = stabilityToken
+        Spaces.readCurrentSpace(in: layout) { [weak self] id in
+            guard let self, self.finishDockRead(read), self.stabilityToken == check,
+                  self.phase == .holding || self.phase == .settling, self.baseIndex == self.dockIndex else { return }
+            if id == layout.spaceIDs[self.baseIndex] {
+                self.beginLiveCheck()
+            } else if force {
+                // The Dock missed its switch. Bring the picture back to the space it actually shows.
+                if let id, let actual = layout.spaceIDs.firstIndex(of: id) {
+                    self.followDock(at: actual)
+                } else {
+                    self.reset()
+                }
+            }
+        }
+    }
+
+    private func beginLiveCheck() {
         stabilityStarted = true
         lastSample = nil
         stabilityToken += 1
         liveCheckTime = Perf.now
+        liveReadyTime = 0
+        sampleCount = 0
+        revealIsCut = false
+        if dockPostTime > 0 { Perf.ms("dock.postToConfirmed", since: dockPostTime) }
         let token = stabilityToken
         sampleLiveDesktop(token, deadline: CACurrentMediaTime() + Config.revealMaxWait)
         // The deadline above is checked when a sample comes back. A capture that hangs never comes back,
@@ -1158,51 +1333,79 @@ final class TransitionController {
             guard let self, token == self.stabilityToken, !self.liveReady,
                   self.phase == .settling || self.phase == .holding
             else { return }
-            log.notice("the check of the live desktop did not answer, fading anyway")
-            self.liveReady = true
+            log.notice("the check of the live desktop did not answer, removing the cover")
+            self.markLiveReady(cut: true)
+        }
+    }
+
+    private func markLiveReady(cut: Bool = false) {
+        guard !liveReady else { return }
+        liveReady = true
+        liveReadyTime = Perf.now
+        revealIsCut = cut
+        Perf.ms("phase.sampleToReady", since: liveCheckTime)
+        Perf.mark("live.samples", Double(sampleCount))
+        if phase == .holding || (phase == .settling && abs(progress) < Config.revealStartDistance) {
+            startReveal()
         }
     }
 
     private func startReveal() {
         if releaseTime > 0 { Perf.ms("phase.releaseToReveal", since: releaseTime) }
         if liveCheckTime > 0 { Perf.ms("phase.liveCheck", since: liveCheckTime) }
+        if liveReadyTime > 0 { Perf.ms("phase.readyToReveal", since: liveReadyTime) }
         stabilityToken += 1
         stabilityStarted = false
         lastSample = nil
-        revealIsCut = !overlay.canFadeOut
+        revealIsCut = revealIsCut || !overlay.canFadeOut
         phase = .revealing
         phaseStart = CACurrentMediaTime()
     }
 
-    /// Looks at the desktop below the overlay until two looks in a row are the same.
+    /// Accept a known destination or two stable looks. The departure can be perfectly still too.
     private func sampleLiveDesktop(_ token: Int, deadline: CFTimeInterval) {
         guard let layout else {
-            liveReady = true
+            markLiveReady()
             return
         }
-        snapshotter.sampleBelow(windowNumber: overlay.windowNumber, screen: layout.screen) { [weak self] sample in
+        var reference: Snapshotter.Reference?
+        if tourOriginSample == nil, let departureID,
+           let from = cache[ImageKey(display: layout.displayID, space: departureID)],
+           let to = cache[ImageKey(display: layout.displayID, space: layout.spaceIDs[baseIndex])],
+           to.verifiedSpace, from.verifiedSpace, to.includesDock != overlayIsBelowDock, from.includesDock == to.includesDock,
+           Perf.now - to.capturedAt < Config.liveReferenceMaxAge, Perf.now - from.capturedAt < Config.liveReferenceMaxAge {
+            reference = Snapshotter.Reference(destination: to, departure: from)
+        }
+        sampleCount += 1
+        snapshotter.sampleBelow(windowNumber: overlay.windowNumber, screen: layout.screen, reference: reference) { [weak self] sample, match in
             // A new swipe that catches the overlay ends this check.
-            guard let self, token == self.stabilityToken, self.phase == .settling || self.phase == .holding else { return }
+            guard let self, token == self.stabilityToken, !self.liveReady,
+                  self.phase == .settling || self.phase == .holding else { return }
             guard let sample else {
-                self.liveReady = true
+                self.markLiveReady(cut: true)
+                return
+            }
+            if self.sampleCount == 1, reference != nil { Perf.mark("live.cacheMatch", match == .destination ? 1 : 0) }
+            if match == .destination {
+                self.markLiveReady()
                 return
             }
             if let origin = self.tourOriginSample {
                 // After a visit of all spaces: not "has it stopped changing" but "is it the desktop we
                 // started on". A desktop that was visited can look still and be the wrong one.
                 if Snapshotter.samplesMatch(origin, sample, sameDesktop: true) {
-                    self.liveReady = true
+                    self.markLiveReady()
                     return
                 }
-            } else if let previous = self.lastSample, Snapshotter.samplesMatch(previous, sample) {
-                self.liveReady = true
+            } else if match != .waiting, let previous = self.lastSample, Snapshotter.samplesMatch(previous, sample) {
+                self.markLiveReady()
                 return
             }
             if CACurrentMediaTime() > deadline {
-                log.info("live desktop still changing, fading anyway")
-                self.liveReady = true
+                log.info("live desktop still changing, removing the cover")
+                self.markLiveReady(cut: true)
             } else {
-                self.lastSample = sample
+                self.lastSample = match == .waiting ? nil : sample
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
                     guard let self, token == self.stabilityToken else { return }
                     self.sampleLiveDesktop(token, deadline: deadline)
@@ -1240,7 +1443,7 @@ final class TransitionController {
     /// Returns false when the visit could not start now (a swipe is in progress, for example).
     @discardableResult
     func captureAllSpaces(again: Bool = false) -> Bool {
-        guard isEnabled, drawsTransitions, phase == .idle, !overlayIsVisible, instantPump == nil,
+        guard isEnabled, drawsTransitions, phase == .idle, !waitingForLayout, !overlayIsVisible, instantPump == nil,
               let layout = currentLayout()
         else { return false }
         // One space: nothing to visit, and nothing to try again.
@@ -1305,7 +1508,7 @@ final class TransitionController {
             snapshotter.refreshDisplays { [weak self] in
                 guard let self, self.isTouring(token) else { return }
                 // What the desktop below the cover looks like before the first switch.
-                self.snapshotter.sampleBelow(windowNumber: self.overlay.windowNumber, screen: layout.screen) { [weak self] sample in
+                self.snapshotter.sampleBelow(windowNumber: self.overlay.windowNumber, screen: layout.screen) { [weak self] sample, _ in
                     guard let self, self.isTouring(token) else { return }
                     self.tourOriginSample = sample
                     self.visitNextSpace(token)
@@ -1457,12 +1660,16 @@ final class TransitionController {
     // MARK: - Reset
 
     private func reset() {
+        cancelInputRead()
+        invalidateDockRead()
         if phase == .revealing { Perf.ms("phase.reveal", since: phaseStart) }
         if beginTime > 0, overlayIsVisible { Perf.ms("gesture.total", since: beginTime) }
         armTime = 0
         beginTime = 0
         releaseTime = 0
         liveCheckTime = 0
+        liveReadyTime = 0
+        revealIsCut = false
         if overlayIsVisible, phase != .revealing {
             log.notice("reset with the overlay visible in phase \(String(describing: self.phase), privacy: .public)")
         }
@@ -1502,22 +1709,23 @@ final class TransitionController {
     /// Captures the space we just arrived on, now that the overlay is gone and the desktop is at rest.
     /// A new swipe cancels it, because a swipe takes its own capture.
     private func refreshCurrentSpace(_ token: Int) {
+        guard let layout else { return }
+        let spaceID = layout.spaceIDs[baseIndex]
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, token == self.refreshToken, self.phase == .idle, !self.overlayIsVisible,
-                  let layout = self.currentLayout()
-            else { return }
-            let spaceID = layout.spaceIDs[layout.currentIndex]
-            self.snapshotter.capture(
-                screen: layout.screen, includeDock: AppSettings.shared.dockMovesWithSpace, spaceID: spaceID
-            ) { [weak self] snapshot in
-                guard let self, let snapshot, token == self.refreshToken, !self.overlayIsVisible,
-                      // The image is of this space only if the space did not change during the capture.
-                      let after = Spaces.layout(for: layout),
-                      after.spaceIDs.indices.contains(after.currentIndex),
-                      after.spaceIDs[after.currentIndex] == spaceID
-                else { return }
-                self.store(snapshot, for: ImageKey(display: layout.displayID, space: spaceID), in: layout)
-                log.info("refreshed the image of space \(spaceID)")
+            guard let self, token == self.refreshToken, self.phase == .idle, !self.overlayIsVisible else { return }
+            Spaces.readCurrentSpace(in: layout) { [weak self] before in
+                guard let self, before == spaceID, token == self.refreshToken, !self.overlayIsVisible else { return }
+                self.snapshotter.capture(
+                    screen: layout.screen, includeDock: AppSettings.shared.dockMovesWithSpace, spaceID: spaceID
+                ) { [weak self] snapshot in
+                    guard let self, let snapshot, token == self.refreshToken, !self.overlayIsVisible else { return }
+                    Spaces.readCurrentSpace(in: layout) { [weak self] after in
+                        guard let self, token == self.refreshToken, !self.overlayIsVisible, after == spaceID else { return }
+                        var checked = snapshot
+                        checked.verifiedSpace = true
+                        self.store(checked, for: ImageKey(display: layout.displayID, space: spaceID), in: layout)
+                    }
+                }
             }
         }
     }
@@ -1535,6 +1743,7 @@ final class TransitionController {
     /// The trackpad devices were registered again: a touch in progress will never send its lift frame.
     /// An open drag ends where it is, as when the trackpad stops reporting.
     func inputWasReset() {
+        if waitingForLayout { abort(); return }
         if instantSwipeActive {
             instantSwipeActive = false
             stopWatchdog()

@@ -30,6 +30,11 @@ final class SwipeRecognizer {
         }
     }
 
+    /// The number of fingers in the last frame, for the log of a release.
+    private(set) var lastFingerCount = 0
+    /// The most contacts left out of one frame of this gesture (palms, a resting thumb).
+    private(set) var rejectedInGesture = 0
+
     private var state = State.idle
     private var device: UInt = 0
     /// When the device of the gesture last sent a frame, on the main thread's clock.
@@ -54,6 +59,9 @@ final class SwipeRecognizer {
         lastDeviceFrame = now
 
         let count = frame.count
+        lastFingerCount = count
+        if state == .idle { rejectedInGesture = 0 }
+        rejectedInGesture = max(rejectedInGesture, frame.rejected)
         let centroid = frame.centroid
 
         switch state {
