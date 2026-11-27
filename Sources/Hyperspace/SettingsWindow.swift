@@ -13,41 +13,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         if window == nil {
-            let host = NSHostingView(rootView: SettingsView(settings: .shared, status: .shared) { [weak self] in
+            let view = SettingsView(settings: .shared, status: .shared) { [weak self] in
                 self?.window?.close()
-            })
-            let frame = CGRect(origin: .zero, size: host.fittingSize)
-
-            let window = SettingsWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = true
-            window.isMovableByWindowBackground = false
-            window.isReleasedWhenClosed = false
-            window.delegate = self
-
-            let blur = NSVisualEffectView(frame: frame)
-            blur.material = .hudWindow
-            blur.blendingMode = .behindWindow
-            blur.state = .active
-            blur.autoresizingMask = [.width, .height]
-
-            host.frame = frame
-            host.autoresizingMask = [.width, .height]
-
-            let container = NSView(frame: frame)
-            container.wantsLayer = true
-            container.layer?.cornerRadius = Self.cornerRadius
-            container.layer?.cornerCurve = .continuous
-            container.layer?.masksToBounds = true
-            container.addSubview(blur)
-            container.addSubview(host)
-
-            window.contentView = container
-            host.layoutSubtreeIfNeeded()
-            window.setContentSize(host.fittingSize)
-            window.center()
-            self.window = window
+            }
+            window = Self.makePanel(view, delegate: self)
         }
         // A regular app while the window is open, so Command-Tab finds it.
         NSApp.setActivationPolicy(.regular)
@@ -62,9 +31,47 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             NSApp.setActivationPolicy(.accessory)
         }
     }
+
+    /// A borderless, blurred panel with round corners around `content`, as big as the content wants to be.
+    /// The settings window and the setup window are both one.
+    static func makePanel<Content: View>(_ content: Content, delegate: NSWindowDelegate) -> SettingsWindow {
+        let host = NSHostingView(rootView: content)
+        let frame = CGRect(origin: .zero, size: host.fittingSize)
+
+        let window = SettingsWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.isMovableByWindowBackground = false
+        window.isReleasedWhenClosed = false
+        window.delegate = delegate
+
+        let blur = NSVisualEffectView(frame: frame)
+        blur.material = .hudWindow
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.autoresizingMask = [.width, .height]
+
+        host.frame = frame
+        host.autoresizingMask = [.width, .height]
+
+        let container = NSView(frame: frame)
+        container.wantsLayer = true
+        container.layer?.cornerRadius = cornerRadius
+        container.layer?.cornerCurve = .continuous
+        container.layer?.masksToBounds = true
+        container.addSubview(blur)
+        container.addSubview(host)
+
+        window.contentView = container
+        host.layoutSubtreeIfNeeded()
+        window.setContentSize(host.fittingSize)
+        window.center()
+        return window
+    }
 }
 
-private final class SettingsWindow: NSWindow {
+final class SettingsWindow: NSWindow {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -107,7 +114,7 @@ private final class SettingsWindow: NSWindow {
 }
 
 /// Marks the area behind it as a place to hold and move the window. Put it only behind views that take no clicks.
-private struct WindowDragRegion: NSViewRepresentable {
+struct WindowDragRegion: NSViewRepresentable {
     final class RegionView: NSView {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -133,7 +140,7 @@ enum SettingsLayout {
 }
 
 /// Dark and slightly blue in dark mode, white in light mode. See-through, so the blur shows.
-private let panelTint = NSColor(name: nil) { appearance in
+let panelTint = NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         ? NSColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 0.66)
         : NSColor(white: 1, alpha: 0.55)
@@ -240,7 +247,7 @@ private struct StatusLine: View {
     }
 }
 
-private struct SectionLabel: View {
+struct SectionLabel: View {
     let title: String
     init(_ title: String) { self.title = title }
 
@@ -286,7 +293,7 @@ private struct TransitionGrid: View {
     }
 }
 
-private struct TransitionCard: View {
+struct TransitionCard: View {
     let style: TransitionStyle
     let speed: Double
     let dockMovesWithSpace: Bool
@@ -492,7 +499,7 @@ private struct PermissionRow: View {
 
 // MARK: Rows
 
-private extension View {
+extension View {
     /// A grouped panel, like a section of System Settings, drawn on the blur.
     func groupBox() -> some View {
         let shape = RoundedRectangle(cornerRadius: SettingsLayout.groupRadius, style: .continuous)
@@ -502,7 +509,7 @@ private extension View {
     }
 }
 
-private struct RowDivider: View {
+struct RowDivider: View {
     var body: some View {
         Rectangle()
             .fill(Color.primary.opacity(0.08))
@@ -549,7 +556,7 @@ private struct SliderRow: View {
     }
 }
 
-private struct SwitchRow: View {
+struct SwitchRow: View {
     let title: String
     @Binding var isOn: Bool
     @Environment(\.isEnabled) private var isEnabled

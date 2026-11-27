@@ -3,8 +3,9 @@ import ApplicationServices
 import CDockSwipe
 import os
 import ServiceManagement
+import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopoverDelegate {
     private static let loginItemSetUpKey = "loginItemSetUp"
 
     private var statusItem: NSStatusItem?
@@ -13,6 +14,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private let settings = AppSettings.shared
     private let settingsWindow = SettingsWindowController()
+    private let setupWindow = SetupWindowController()
+    private let setup = SetupProgress.shared
+    private var coach: NSPopover?
     private let status = AppStatus.shared
     private var hasAccessibility = false
     private var hasScreenRecording = false
@@ -42,9 +46,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.setOpensAtLogin(enabled)
             self?.evaluate()
         }
+        status.refresh = { [weak self] in self?.evaluate() }
+        status.captureForSetup = { [weak self] done in self?.captureForSetup(done) }
+        setupWindow.onClose = { [weak self] finished in self?.setupDidClose(finished: finished) }
+
+        // Someone who used an earlier version is set up already.
+        let firstLaunch = !UserDefaults.standard.bool(forKey: Self.loginItemSetUpKey)
+        if firstLaunch {
+            // Saved now, so a relaunch in the middle of the setup does not take this user for an old one.
+            setup.recordStart()
+        } else if !setup.hasRecord {
+            setup.isComplete = true
+        }
+        let showsSetup = !setup.isComplete || CommandLine.arguments.contains("--setup")
 
         // Open at login is on by default. This runs one time, so a later choice in the menu stays.
-        if !UserDefaults.standard.bool(forKey: Self.loginItemSetUpKey) {
+        if firstLaunch {
             UserDefaults.standard.set(true, forKey: Self.loginItemSetUpKey)
             setOpensAtLogin(true)
         }
@@ -75,13 +92,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hasTrackpad = MultitouchMonitor.shared.start()
         MultitouchMonitor.shared.watchDevices()
 
-        // Both prompts appear one time. The timer below sees the result.
-        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(prompt)
-        if !CGPreflightScreenCaptureAccess() {
-            CGRequestScreenCaptureAccess()
+        // Both prompts appear one time. The timer below sees the result. The setup asks for them itself,
+        // each with its reason, when the user gets to them.
+        if !showsSetup {
+            let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(prompt)
+            if !CGPreflightScreenCaptureAccess() {
+                CGRequestScreenCaptureAccess()
+            }
         }
 
+        if showsSetup {
+            setupWindow.show(from: setup.isComplete ? .welcome : nil)
+        }
         evaluate()
 
         let workspace = NSWorkspace.shared.notificationCenter
@@ -145,7 +168,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             didCaptureSpaces = false
         }
         // Instant draws nothing and needs no images. They are taken when a drawn transition is chosen.
-        if active, settings.transition.isDrawn, !didCaptureSpaces, Config.captureSpacesAtLaunch {
+        // While the setup is open, it takes the pictures itself, after it says what is about to happen.
+        if active, settings.transition.isDrawn, !didCaptureSpaces, Config.captureSpacesAtLaunch, !setupWindow.isOpen {
             didCaptureSpaces = true
             captureAttempts = 0
             captureSpacesAtLaunch()
@@ -258,8 +282,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The user opened the app again while it runs: from Spotlight, Finder or Launchpad. This is the way
     /// to the settings when the icon is hidden, and it does the same when the icon is there.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        settingsWindow.show()
+        if setup.isComplete {
+            settingsWindow.show()
+        } else {
+            setupWindow.show()
+        }
         return false
+    }
+
+    // MARK: - Setup
+
+    func popoverDidClose(_ notification: Notification) {
+        coach = nil
+    }
+
+    @objc private func openSetup() {
+        setupWindow.show()
+    }
+
+    /// The pictures of every space, for the step of the setup that says so first.
+    private func captureForSetup(_ done: @escaping (Bool) -> Void) {
+        evaluate()
+        let started = controller.captureAllSpaces { [weak self] complete in
+            if complete { self?.didCaptureSpaces = true }
+            done(complete)
+        }
+        if !started { done(false) }
+    }
+
+    private func setupDidClose(finished: Bool) {
+        // No visit of all spaces now: it would freeze the screen below the popover. Each swipe captures
+        // the spaces it reaches, and Recapture is in the menu.
+        didCaptureSpaces = true
+        evaluate()
+        // Where the app went: it has no window and no Dock icon, only the icon in the menu bar.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.showCoach(finished: finished)
+        }
+    }
+
+    private func showCoach(finished: Bool) {
+        // Not when the icon is hidden, or behind the notch where there is no room for it.
+        guard settings.showsMenuBarIcon, let button = statusItem?.button, let window = button.window,
+              window.occlusionState.contains(.visible)
+        else { return }
+        coach?.close()
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        // A transient popover closes on a click elsewhere only while its app is active.
+        NSApp.activate(ignoringOtherApps: true)
+        popover.contentViewController = NSHostingController(rootView: CoachView(finished: finished) { [weak self] in
+            self?.coach?.close()
+        })
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        coach = popover
     }
 
     /// Hides the icon and gives its place on `screen`, for the loader on the cover of the visit of all
@@ -305,6 +383,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let open = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         open.target = self
         menu.addItem(open)
+        if !setup.isComplete {
+            menu.addItem(actionItem("Continue Setup…", #selector(openSetup)))
+        }
         menu.addItem(.separator())
 
         let capture = actionItem("Recapture All Spaces", #selector(captureSpaces))

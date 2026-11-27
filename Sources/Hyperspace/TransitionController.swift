@@ -202,6 +202,8 @@ final class TransitionController {
     private var instantPump: Timer?
 
     private var tourRoute: [Int] = []
+    /// For the visit in progress. See `captureAllSpaces`.
+    private var visitCompletion: ((Bool) -> Void)?
     private var tourToken = 0
     /// The kind of image this visit makes: with the Dock in it, or without.
     private var tourIncludesDock = true
@@ -1441,13 +1443,19 @@ final class TransitionController {
     /// captures each one, and comes back. It takes about a second.
     /// `again` also replaces the images we already have.
     /// Returns false when the visit could not start now (a swipe is in progress, for example).
+    /// `completion` runs on the main thread when the visit is over and the screen is live again, or at once
+    /// when there is nothing to visit. Not when this returns false. Its value is true when every space of
+    /// the display has an image now: a visit can stop early.
     @discardableResult
-    func captureAllSpaces(again: Bool = false) -> Bool {
+    func captureAllSpaces(again: Bool = false, completion: ((Bool) -> Void)? = nil) -> Bool {
         guard isEnabled, drawsTransitions, phase == .idle, !waitingForLayout, !overlayIsVisible, instantPump == nil,
               let layout = currentLayout()
         else { return false }
         // One space: nothing to visit, and nothing to try again.
-        guard layout.spaceIDs.count > 1 else { return true }
+        guard layout.spaceIDs.count > 1 else {
+            completion?(true)
+            return true
+        }
 
         if again {
             forgetAllImages()
@@ -1458,7 +1466,10 @@ final class TransitionController {
         let unknown = layout.spaceIDs.indices.filter {
             $0 != origin && imageIncludesDock(ImageKey(display: layout.displayID, space: layout.spaceIDs[$0])) != includeDock
         }
-        guard let lowest = unknown.min(), let highest = unknown.max() else { return true }
+        guard let lowest = unknown.min(), let highest = unknown.max() else {
+            completion?(true)
+            return true
+        }
 
         // Go to the nearer end first, then to the other end, then back.
         let low = min(lowest, origin)
@@ -1484,6 +1495,7 @@ final class TransitionController {
         progress = 0
         velocity = 0
         phase = .touring
+        visitCompletion = completion
 
         // The overlay covers the screen, so nothing may leave it there.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3 + 0.8 * Double(route.count)) { [weak self] in
@@ -1565,6 +1577,15 @@ final class TransitionController {
         CATransaction.commit()
         overlay.present()
         startOverlayGuard()
+    }
+
+    /// True when each space of the display under the pointer has an image of the kind the settings ask for.
+    private func hasImageOfEverySpace() -> Bool {
+        guard let layout = currentLayout() else { return false }
+        let includeDock = AppSettings.shared.dockMovesWithSpace
+        return layout.spaceIDs.allSatisfy {
+            imageIncludesDock(ImageKey(display: layout.displayID, space: $0)) == includeDock
+        }
     }
 
     private func isTouring(_ token: Int) -> Bool {
@@ -1704,6 +1725,11 @@ final class TransitionController {
         // Only the end of a visit of all spaces uses this. A swipe must not wait for that desktop.
         tourOriginSample = nil
         showMenuBarIcon?()
+        // The end of a visit, finished or stopped: the screen is live again.
+        if let completion = visitCompletion {
+            visitCompletion = nil
+            completion(hasImageOfEverySpace())
+        }
     }
 
     /// Captures the space we just arrived on, now that the overlay is gone and the desktop is at rest.

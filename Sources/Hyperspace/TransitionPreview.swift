@@ -18,12 +18,14 @@ struct TransitionPreview: View {
     let speed: Double
     /// The setting "Dock and menu bar move with the space". It changes the custom transitions only.
     var dockMovesWithSpace = true
+    /// Draws the same picture larger, sharp at any size. The setup window shows one large.
+    var scale: CGFloat = 1
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Every transition gets the same time slot for one move and its pause, so all previews start
     /// their moves together and the faster one visibly arrives first.
-    private static let slot: Double = 1.9
+    static let slot: Double = 1.9
     private static let stops: [Double] = [0, 1, 2, 1, 0]
 
     /// As wide as the widest drawing. Every drawing is in the middle of this area, so the previews are
@@ -34,10 +36,10 @@ struct TransitionPreview: View {
         TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { timeline in
             let position = reduceMotion ? 0 : position(at: timeline.date.timeIntervalSinceReferenceDate)
             // During the pause the clock still ticks, but the Canvas shows the same pixels.
-            PreviewDrawing(style: style, position: position, dockInSpace: style.isDrawn && dockMovesWithSpace)
+            PreviewDrawing(style: style, position: position, dockInSpace: style.isDrawn && dockMovesWithSpace, scale: scale)
                 .equatable()
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: Self.size.width * scale, height: Self.size.height * scale)
         .accessibilityHidden(true)
     }
 
@@ -147,9 +149,12 @@ private struct PreviewDrawing: View, Equatable {
     let style: TransitionStyle
     let position: Double
     let dockInSpace: Bool
+    var scale: CGFloat = 1
 
     var body: some View {
-        Canvas { context, size in
+        Canvas { context, canvasSize in
+            context.scaleBy(x: scale, y: scale)
+            let size = CGSize(width: canvasSize.width / scale, height: canvasSize.height / scale)
             switch style {
             case .system, .lightweight, .instant: drawSlide(in: &context, size: size, position: position)
             case .hexagon: drawHexagon(in: &context, size: size, position: position)

@@ -21,6 +21,11 @@ import Observation
     @ObservationIgnored var relaunch: () -> Void = {}
     @ObservationIgnored var captureSpaces: () -> Void = {}
     @ObservationIgnored var setOpensAtLogin: (Bool) -> Void = { _ in }
+    /// Reads the permissions and the devices again now, instead of at the next poll.
+    @ObservationIgnored var refresh: () -> Void = {}
+    /// Takes a picture of every space for the setup. The answer is false when the visit could not start or
+    /// did not get every space.
+    @ObservationIgnored var captureForSetup: (@escaping (Bool) -> Void) -> Void = { $0(false) }
 
     var needsPermissions: Bool { !hasAccessibility || !hasScreenRecording }
 
